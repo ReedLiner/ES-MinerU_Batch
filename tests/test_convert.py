@@ -39,8 +39,10 @@ class FakeClient:
 
     def __init__(self):
         self.calls: list[dict] = []
+        self.extra_formats: list[str] = []
 
-    def convert(self, source, out_md, page_ranges=None, progress=None, cancel_check=None):
+    def convert(self, source, out_md, page_ranges=None, progress=None, cancel_check=None,
+                write_sidecars=True):
         source = Path(source)
         out_md = Path(out_md)
         self.calls.append({
@@ -48,6 +50,7 @@ class FakeClient:
             "out_md": out_md,
             "page_ranges": page_ranges,
             "cancel_check": cancel_check,
+            "write_sidecars": write_sidecars,
         })
         out_md.parent.mkdir(parents=True, exist_ok=True)
         out_md.write_text(f"content-{page_ranges or 'full'}", encoding="utf-8")
@@ -139,6 +142,26 @@ def test_large_pdf_chunks_and_merges(tmp_path):
     assert not list(tmp_path.glob("*.part*.md"))
     assert any("第 1/2 段" in m for m in messages)
     assert any("第 2/2 段" in m for m in messages)
+
+
+def test_chunked_pdf_says_extra_formats_were_skipped(tmp_path):
+    """勾选了额外输出格式、拖进来的却是超 200 页的 PDF：分段请求拿不到整份副格式。
+    不能一声不吭——用户会以为 Word 文件藏在哪个角落里。"""
+    src = _make_pdf(tmp_path / "大.pdf", 201)
+    client = FakeClient()
+    client.extra_formats = ["docx", "html"]
+    messages = []
+    convert_file(src, tmp_path / "大.md", client, progress=messages.append)
+
+    assert all(c["write_sidecars"] is False for c in client.calls)
+    assert any("额外输出格式" in m for m in messages), messages
+
+
+def test_chunked_pdf_stays_quiet_without_extra_formats(tmp_path):
+    src = _make_pdf(tmp_path / "静.pdf", 201)
+    messages = []
+    convert_file(src, tmp_path / "静.md", FakeClient(), progress=messages.append)
+    assert not any("额外输出格式" in m for m in messages), messages
 
 
 def test_resume_skips_finished_parts(tmp_path):
@@ -251,6 +274,47 @@ def test_empty_part_is_reconverted(tmp_path):
 def test_progress_callback_optional(tmp_path):
     src = _make_pdf(tmp_path / "a.pdf", 3)
     convert_file(src, tmp_path / "a.md", FakeClient())  # 不传 progress 不报错
+
+
+def test_sidecars_only_for_whole_file_jobs(tmp_path):
+    """分段转换的每一段都不要写副格式：a.part1.docx 既无法合并，又是留在输出目录里的垃圾。"""
+    small = tmp_path / "s.docx"
+    small.write_bytes(b"x")
+    c1 = FakeClient()
+    convert_file(small, tmp_path / "s.md", c1)
+    assert c1.calls[0]["write_sidecars"] is True
+
+    big = _make_pdf(tmp_path / "b.pdf", 201)
+    c2 = FakeClient()
+    convert_file(big, tmp_path / "b.md", c2)
+    assert [c["write_sidecars"] for c in c2.calls] == [False, False]
+
+
+def test_merge_failure_keeps_existing_md(tmp_path):
+    """合并中途出错不能把上一次的好文件截断成半截——用户分不清那是成品还是残品。"""
+    from app.engine.convert import _merge
+
+    out = tmp_path / "a.md"
+    out.write_bytes(b"OLD GOOD CONTENT")
+    parts = [tmp_path / "a.part1.md", tmp_path / "a.part2.md"]
+    parts[0].write_bytes(b"NEW PART 1")
+    # parts[1] 故意不存在 → 合并必然失败
+    with pytest.raises(MineruError):
+        _merge(parts, out)
+    assert out.read_bytes() == b"OLD GOOD CONTENT"
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_merge_success_leaves_no_tmp(tmp_path):
+    from app.engine.convert import _merge
+
+    out = tmp_path / "a.md"
+    parts = [tmp_path / "a.part1.md", tmp_path / "a.part2.md"]
+    parts[0].write_bytes(b"ONE")
+    parts[1].write_bytes(b"TWO")
+    _merge(parts, out)
+    assert out.read_bytes() == b"ONE\n\nTWO"
+    assert not list(tmp_path.glob("*.tmp"))
 
 
 def test_cancel_check_forwarded(tmp_path):

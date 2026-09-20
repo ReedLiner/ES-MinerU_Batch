@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-import ctypes
 import os
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 SUPPORTED_EXTS = {
     ".pdf", ".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx",
-    ".png", ".jpg", ".jpeg", ".bmp", ".webp", ".html", ".htm",
+    ".png", ".jpg", ".jpeg", ".bmp", ".webp", ".gif", ".html", ".htm",
 }
+# 官方列表里的 .jp2 不收：2026-09-18 实测服务端回 failed / "unsupported file type"
 
 
 @dataclass(frozen=True)
@@ -19,17 +18,6 @@ class ConvertTask:
     source: Path
     output_md: Path
     stem: str
-
-
-def documents_dir() -> Path:
-    """当前用户的「文档」目录（兼容 OneDrive 重定向）。"""
-    if sys.platform == "win32":
-        buf = ctypes.create_unicode_buffer(260)
-        # CSIDL_PERSONAL = 5
-        ctypes.windll.shell32.SHGetFolderPathW(0, 5, 0, 0, buf)
-        if buf.value:
-            return Path(buf.value)
-    return Path.home() / "Documents"
 
 
 def is_supported(path: Path) -> bool:

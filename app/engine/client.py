@@ -15,8 +15,14 @@ from typing import Any, Callable
 
 import requests
 
+from app.core import app_log
 from app.core.config import MAX_BATCH_FILES
-from app.engine.errors import MineruError, friendly_message, redact
+from app.engine.errors import (
+    MineruError,
+    friendly_message,
+    redact,
+    server_failure_message,
+)
 
 API_BASE = "https://mineru.net/api/v4"
 MAX_FILE_SIZE = 200 * 1024 * 1024  # 200 MB（MinerU 在线上限）
@@ -25,11 +31,22 @@ _POLL_INITIAL = 2.0
 _POLL_MAX = 15.0
 _UPLOAD_CHUNK = 8 * 1024 * 1024
 _RETRY_TIMES = 2             # 网络类失败额外重试次数
-_RETRY_TIMES_RATE = 4        # 限流（429）额外重试次数更多
+_RETRY_TIMES_RATE = 6        # 限流（429）多试几次：官方是"每分钟"限流，预算必须跨得过 60 秒
 _RETRY_INITIAL = 1.0         # 退避起始秒数
 _RETRY_CAP = 30.0            # 单次退避上限
-_RETRYABLE = {"NETWORK", "RATE_LIMIT", "HTTP_5XX"}
-_POLL_FAIL_TOLERANCE = 3     # 轮询期连续网络失败达到该次数才判失败
+_RETRY_CAP_RATE = 60.0       # 限流退避上限（对齐一分钟窗口）
+
+# 官方实测：/file-urls/batch 每分钟最多 50 个链接，超了直接 429（且返回体是裸字符串）
+APPLY_WINDOW = 60.0
+APPLY_LIMIT = 50
+
+# 服务端暂时性故障（官方建议“稍后再试”）：与网络抖动同等对待，退避重试
+_TRANSIENT_CODES = {"-10001", "-60007", "-60009", "-60010"}
+# 单个文件的参数性拒绝（文件名超长、格式不支持）：只有这类才值得降级为逐个提交
+_DEGRADE_CODES = {"-500", "-10002", "-60002"}
+_RETRYABLE = {"NETWORK", "RATE_LIMIT", "HTTP_5XX", "BAD_RESPONSE"} | _TRANSIENT_CODES
+_POLL_FAIL_TOLERANCE = 3     # 还没拿到任何任务记录时，连续空响应/瞬断达到该次数才判失败
+_SCRATCH_MAX_AGE = 3600.0    # 临时文件老于此长度才当垃圾：更新的可能是在途任务的半成品
 
 _SLEEP = time.sleep  # 测试可替换
 
@@ -43,6 +60,13 @@ CancelCheck = Callable[[], bool]
 
 HTML_EXTS = (".html", ".htm")
 
+# 请求 extra_formats 后 zip 里的实际文件名（2026-09-18 实测），-> 落盘时用的扩展名
+SIDECAR_FILES = {
+    "docx": ("full.docx", ".docx"),
+    "html": ("full.html", ".html"),
+    "latex": ("full.tex", ".tex"),
+}
+
 
 class MineruClient:
     def __init__(
@@ -53,6 +77,7 @@ class MineruClient:
         timeout: int = 1800,
         is_ocr: bool = False,
         language: str = "ch",
+        extra_formats: list[str] | None = None,
     ):
         key = (token or "").strip()
         if not key:
@@ -63,6 +88,13 @@ class MineruClient:
         self._timeout = timeout
         self._is_ocr = bool(is_ocr)
         self._language = language or "ch"
+        self._extra_formats = [f for f in (extra_formats or []) if f in SIDECAR_FILES]
+        self._apply_times: list[float] = []   # 最近申请上传链接的时刻（限流用）
+
+    @property
+    def extra_formats(self) -> list[str]:
+        """本客户端请求的额外输出格式；分段转换不支持，界面据此提示用户。"""
+        return list(self._extra_formats)
 
     # ---------- 主流程 ----------
 
@@ -73,6 +105,7 @@ class MineruClient:
         page_ranges: str | None = None,
         progress: ProgressCb | None = None,
         cancel_check: CancelCheck | None = None,
+        write_sidecars: bool = True,
     ) -> None:
         source = Path(source)
         out_md = Path(out_md)
@@ -87,22 +120,22 @@ class MineruClient:
             ) from exc
         if size > MAX_FILE_SIZE:
             raise MineruError(f"文件 {source.name} 超过 200MB", code="-60005")
-        out_md.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_output_dir(out_md.parent)
 
         # 申请链接与上传阶段失败可安全重试（任务尚未开始，不产生额外额度）
         batch_id, raw_upload_url = self._retry(
-            lambda: self._create_batch(source, page_ranges), cancel_check
+            lambda: self._create_batch(source, page_ranges, write_sidecars, progress), cancel_check
         )
         upload_url = _require_https(raw_upload_url, "上传")
         _report(progress, "上传文件中…")
         self._retry(lambda: self._upload(upload_url, source), cancel_check)
         _report(progress, "MinerU 转换中…")
-        data = self._poll_batch(batch_id, cancel_check)
+        data = self._poll_batch(batch_id, cancel_check, progress=progress)
 
         records = _records(data)
         record = records[0] if records else {}
         if record.get("err_msg"):
-            raise MineruError(f"转换失败：{record['err_msg']}")
+            raise MineruError(f"转换失败：{server_failure_message(record['err_msg'])}")
         zip_url = record.get("full_zip_url") or data.get("full_zip_url")
         if not zip_url:
             raise MineruError("任务完成但未返回下载地址")
@@ -112,6 +145,8 @@ class MineruClient:
         try:
             self._retry(lambda: self._download(zip_url, tmp_zip), cancel_check)
             _extract_full_md(tmp_zip, out_md)
+            if write_sidecars:
+                _extract_sidecars(tmp_zip, out_md, self._extra_formats, progress)
         finally:
             _safe_unlink(tmp_zip)
 
@@ -134,9 +169,29 @@ class MineruClient:
                 if attempt >= max_extra:
                     raise
                 base = getattr(exc, "retry_after", None) or delay
-                _SLEEP(min(base, _RETRY_CAP))
-                delay = min(delay * 2, _RETRY_CAP)
+                cap = _RETRY_CAP_RATE if exc.code == "RATE_LIMIT" else _RETRY_CAP
+                _SLEEP(min(base, cap))
+                delay = min(delay * 2, cap)
                 attempt += 1
+
+    def _throttle_applies(self, count: int, progress: ProgressCb | None = None,
+                          now: float | None = None) -> None:
+        """申请上传链接前自我限速。
+
+        官方实测：/file-urls/batch 每分钟最多 50 个链接，超了回 429。
+        与其撞上去再退避，不如自己错开——逐个转换的大文件夹最容易踩。
+        重试的每一次都算一次申请：429/5xx 说明请求真的到过服务端，占了额度。
+        """
+        now = time.monotonic() if now is None else now
+        self._apply_times = [t for t in self._apply_times if now - t < APPLY_WINDOW]
+        # 睡到窗口里腾出足够名额为止：只睡一次的话醒来仍可能超限（那就是真 429）
+        while self._apply_times and len(self._apply_times) + count > APPLY_LIMIT:
+            wait = APPLY_WINDOW - (now - self._apply_times[0]) + 0.2
+            _report(progress, f"MinerU 限流保护（每分钟最多 {APPLY_LIMIT} 个），稍等 {int(wait)} 秒…")
+            _SLEEP(wait)
+            now += wait
+            self._apply_times = [t for t in self._apply_times if now - t < APPLY_WINDOW]
+        self._apply_times.extend([now] * count)
 
     def convert_batch(
         self,
@@ -166,17 +221,19 @@ class MineruClient:
                     f"文件不存在或无法访问：{source.name}",
                     friendly=f"文件无法访问：{source.name}（可能已被移动、删除，或被其他程序占用）",
                 ) from exc
-            Path(out_md).parent.mkdir(parents=True, exist_ok=True)
+            _ensure_output_dir(Path(out_md).parent)
             sources.append(source)
 
         try:
             batch_id, raw_urls = self._retry(
-                lambda: self._create_batch_many(sources), cancel_check
+                lambda: self._create_batch_many(sources, progress), cancel_check
             )
         except MineruError as exc:
-            if exc.code in ("CANCELLED", "RATE_LIMIT", "HTTP_5XX"):
-                raise  # 限流/服务错误由 _retry 整批退避重试，绝不降级放大请求量
-            # 提交阶段被业务性拒绝（如文件名超长）：此时尚未上传任何文件，可安全降级为逐个提交
+            # 只有“某个文件的参数被拒”才降级为逐个提交（此时尚未上传，不额外扣额度）。
+            # 额度用尽 / Key 失效 / 服务端暂时不可用等一律原样抛出：
+            # 把它们当 BATCH_REJECTED 会让整组文件再逐个提交一遍，纯属白打请求。
+            if exc.code not in _DEGRADE_CODES:
+                raise
             raise MineruError(
                 redact(str(exc)), code="BATCH_REJECTED", friendly=friendly_message(exc)
             ) from exc
@@ -193,7 +250,7 @@ class MineruClient:
 
         _report(progress, f"MinerU 转换中（{total} 个文件）…")
         # 批量：单个文件失败不中断整批，等所有记录进入终态后逐个判定
-        data = self._poll_batch(batch_id, cancel_check, fail_fast=False)
+        data = self._poll_batch(batch_id, cancel_check, fail_fast=False, progress=progress)
         records = _records(data)
 
         # 按 data_id 精确配对（提交时已保证唯一），返回顺序不可靠也不会错位
@@ -202,19 +259,23 @@ class MineruClient:
             key = rec.get("data_id")
             if key:
                 by_id[key] = rec
+        # 只有“整批都没带 data_id”时才允许按位置兜底。
+        # 部分缺失时兜底会把 A 文件的 Markdown 写给 B 文件，且两者都报成功——静默错文件。
+        positional_ok = bool(records) and not by_id
 
         results: list[tuple[Path, Path, str | None]] = []
         for idx, (src, out_md) in enumerate(jobs):
             source = Path(src)
             out_md = Path(out_md)
             rec = by_id.get(_data_id_for(idx))
-            if rec is None and idx < len(records):
-                rec = records[idx]  # 兜底：按提交顺序
+            if rec is None and positional_ok and idx < len(records):
+                rec = records[idx]  # 兜底：按提交顺序（此时全部记录都无 data_id，一一对应）
             if rec is None:
                 results.append((source, out_md, "未返回结果"))
                 continue
             if rec.get("state") == "failed":
-                results.append((source, out_md, f"转换失败：{rec.get('err_msg') or 'unknown'}"))
+                err = server_failure_message(rec.get("err_msg") or "") or "unknown"
+                results.append((source, out_md, f"转换失败：{err}"))
                 continue
             try:
                 zip_url = _require_https(rec.get("full_zip_url") or "", "结果下载")
@@ -222,22 +283,27 @@ class MineruClient:
                 try:
                     self._retry(lambda z=zip_url, t=tmp_zip: self._download(z, t), cancel_check)
                     _extract_full_md(tmp_zip, out_md)
+                    _extract_sidecars(tmp_zip, out_md, self._extra_formats, progress)
                 finally:
                     _safe_unlink(tmp_zip)
             except MineruError as exc:
                 results.append((source, out_md, friendly_message(exc)))
+            except Exception as exc:  # 任何一个文件的意外失败都不能带走整批
+                app_log.get().exception("批量中该件未预期错误 %s：%s", source.name, exc)
+                results.append((source, out_md, f"未预期错误：{exc}"))
             else:
                 results.append((source, out_md, None))
         return results
 
     # ---------- 各步骤 ----------
 
-    def _create_batch_many(self, sources: list[Path]) -> tuple[str, list[str]]:
+    def _create_batch_many(self, sources: list[Path], progress: ProgressCb | None = None) -> tuple[str, list[str]]:
         # data_id 用批内序号，保证唯一、短小，用于把结果精确配对回源文件
         files = [
             {"name": s.name, "is_ocr": self._is_ocr, "data_id": _data_id_for(i)}
             for i, s in enumerate(sources)
         ]
+        self._throttle_applies(len(files), progress)
         # 批量任务统一走 vlm（HTML 不参与批量）
         payload = {
             "files": files,
@@ -245,6 +311,8 @@ class MineruClient:
             "language": self._language,
             **DEFAULT_PARAMS,
         }
+        if self._extra_formats:
+            payload["extra_formats"] = self._extra_formats
         body = self._post("/file-urls/batch", payload)
         data = body.get("data") or {}
         batch_id = data.get("batch_id")
@@ -253,11 +321,15 @@ class MineruClient:
             raise MineruError(f"申请上传链接失败: {redact(str(body))}")
         return batch_id, urls
 
-    def _create_batch(self, source: Path, page_ranges: str | None) -> tuple[str, str]:
+    def _create_batch(
+        self, source: Path, page_ranges: str | None, write_sidecars: bool = True,
+        progress: ProgressCb | None = None,
+    ) -> tuple[str, str]:
         # 同样不使用文件名作 data_id，避免长文件名触发 128 字符限制
         files = [{"name": source.name, "is_ocr": self._is_ocr, "data_id": _data_id_for(0)}]
         if page_ranges:
             files[0]["page_ranges"] = page_ranges
+        self._throttle_applies(len(files), progress)
         # 官方要求：HTML 文件必须使用 MinerU-HTML 模型
         model = "MinerU-HTML" if source.suffix.lower() in HTML_EXTS else "vlm"
         payload = {
@@ -266,6 +338,10 @@ class MineruClient:
             "language": self._language,
             **DEFAULT_PARAMS,
         }
+        # 官方文档：extra_formats 对 HTML 源文件无效，别白要；
+        # 分段任务不写副格式，也不该请求（每段都白跑一次格式转换）。
+        if self._extra_formats and write_sidecars and model != "MinerU-HTML":
+            payload["extra_formats"] = self._extra_formats
         body = self._post("/file-urls/batch", payload)
         data = body.get("data") or {}
         batch_id = data.get("batch_id")
@@ -312,11 +388,14 @@ class MineruClient:
         batch_id: str,
         cancel_check: CancelCheck | None = None,
         fail_fast: bool = True,
+        progress: ProgressCb | None = None,
     ) -> dict[str, Any]:
         """轮询结果。fail_fast=True 时任一失败立即报错；批量场景传 False，等全部终态后逐个判定。"""
         started = time.time()
         delay = _POLL_INITIAL
         net_failures = 0
+        seen_records = False
+        last_msg = ""
         while True:
             if cancel_check and cancel_check():
                 raise MineruError("已放弃等待该任务", code="CANCELLED")
@@ -331,10 +410,31 @@ class MineruClient:
                     raise
                 _SLEEP(min(delay, _POLL_MAX))
                 continue
-            net_failures = 0
             data = body.get("data") or {}
             records = _records(data)
+            if not records:
+                # 一条记录都没有：batch_id 可能还没登记，不能干等到 1800s 超时。
+                # 但已经见过记录之后再回空不能判整批死刑——文件都已上传、额度已扣，
+                # 放弃就是白付一次钱再让用户重投，所以那种情况轮到总超时为止。
+                if not seen_records:
+                    net_failures += 1
+                    if net_failures >= _POLL_FAIL_TOLERANCE:
+                        raise MineruError(
+                            "MinerU 没有返回该批次的任何任务记录", code="NO_RECORDS",
+                            friendly="MinerU 这次没有回传任务状态，请稍后重试这个文件。",
+                        )
+                elif time.time() - started >= self._timeout:
+                    raise MineruError(f"转换超时（>{self._timeout}s）", code="TIMEOUT")
+                _SLEEP(min(delay, _POLL_MAX))
+                delay = min(delay * 1.5, _POLL_MAX)
+                continue
+            seen_records = True
+            net_failures = 0
             states = [r.get("state") for r in records]
+            msg = _progress_message(records)
+            if msg and msg != last_msg:
+                last_msg = msg
+                _report(progress, msg)
             if records and all(s == "done" for s in states):
                 return data
             # 任一失败立即报错，避免空转到超时
@@ -342,7 +442,7 @@ class MineruClient:
             if failed is not None:
                 err = failed.get("err_msg") or "unknown"
                 if fail_fast:
-                    raise MineruError(f"转换失败：{err}")
+                    raise MineruError(f"转换失败：{server_failure_message(err)}")
                 if records and all(s in ("done", "failed") for s in states):
                     return data
             if time.time() - started >= self._timeout:
@@ -397,6 +497,11 @@ class MineruClient:
                 body = resp.json()
             except ValueError:
                 return {}
+            if not isinstance(body, dict):
+                # 实测该服务会返回裸 JSON 字符串（如 "You have exceeded the 50 files/min limit..."）
+                raise MineruError(
+                    f"MinerU 返回内容无法识别：{redact(str(body))[:200]}", code="BAD_RESPONSE"
+                )
             code = body.get("code")
             if code not in (0, "0", None, ""):
                 msg = body.get("msg") or body.get("message") or ""
@@ -425,6 +530,22 @@ def _records(data: dict) -> list[dict]:
     return records
 
 
+def _progress_message(records: list[dict]) -> str:
+    """把官方进度字段变成人话；尚无可用信息时返回空串（调用方保持上一次文案）。"""
+    if not records:
+        return ""
+    if len(records) == 1:
+        prog = records[0].get("extract_progress") or {}
+        done, total = prog.get("extracted_pages"), prog.get("total_pages")
+        if isinstance(done, int) and total:
+            return f"MinerU 转换中：已解析 {done}/{total} 页"
+        return ""
+    finished = sum(1 for r in records if r.get("state") in ("done", "failed"))
+    if not finished:
+        return ""
+    return f"MinerU 转换中：已完成 {finished}/{len(records)} 个文件"
+
+
 def _data_id_for(index: int) -> str:
     """批内唯一的 data_id。
 
@@ -451,6 +572,41 @@ def _safe_unlink(path: Path) -> None:
         pass
 
 
+def _scratch_paths(out_md: Path) -> list[Path]:
+    """一个输出路径名下的全部临时文件：a.md.tmp / a.zip.tmp / a.docx.tmp …"""
+    out_md = Path(out_md)
+    targets = [out_md, out_md.with_suffix(".zip")]
+    targets += [out_md.with_suffix(ext) for _member, ext in SIDECAR_FILES.values()]
+    return [p.with_name(p.name + ".tmp") for p in targets]
+
+
+def clean_stale_scratch(out_md: Path) -> None:
+    """清掉上次进程被强杀留下的残骸。尽力而为，不报错。
+
+    只删足够老的：同一个输出路径可能正被另一行使用（同名碰撞时用户可以选择
+    「覆盖」），刚写下的 a.zip.tmp 是在途任务的半成品，不是垃圾。
+    """
+    now = time.time()
+    for stale in _scratch_paths(out_md):
+        try:
+            if now - stale.stat().st_mtime < _SCRATCH_MAX_AGE:
+                continue
+            stale.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _ensure_output_dir(directory: Path) -> None:
+    """建输出目录；路径非法/过长/只盘等一律转成 MineruError（引擎只往外抛这一种）。"""
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise MineruError(
+            f"无法创建输出目录：{exc}",
+            friendly=f"输出位置无法写入（{directory}）：路径可能太长、含非法字符或磁盘只读/已满。",
+        ) from exc
+
+
 def _require_https(url: Any, what: str) -> str:
     """只允许 https 地址，避免把文件内容发到非加密/内网地址。"""
     if not isinstance(url, str) or not url.startswith("https://"):
@@ -458,9 +614,20 @@ def _require_https(url: Any, what: str) -> str:
     return url
 
 
+def _write_zip_member(zf: zipfile.ZipFile, name: str, dest: Path) -> None:
+    """原子写出 zip 内的单个文件：先写 .tmp 再 os.replace，崩溃不会留截断成品。"""
+    tmp = dest.with_name(dest.name + ".tmp")
+    try:
+        with zf.open(name) as src, tmp.open("wb") as dst:
+            shutil.copyfileobj(src, dst)
+        os.replace(tmp, dest)
+    except Exception as exc:
+        # BadZipFile（成员 CRC 损坏）不是 OSError，不一起兜底就会逃出错误边界
+        _safe_unlink(tmp)
+        raise MineruError(f"写入 {dest.name} 失败：{exc}（目标路径不可写、磁盘已满或结果包损坏）") from exc
+
+
 def _extract_full_md(zip_path: Path, out_md: Path) -> None:
-    """原子写出 md：先写 .tmp 再 os.replace，崩溃不会留截断成品。"""
-    tmp = out_md.with_name(out_md.name + ".tmp")
     try:
         with zipfile.ZipFile(zip_path) as zf:
             names = zf.namelist()
@@ -469,14 +636,46 @@ def _extract_full_md(zip_path: Path, out_md: Path) -> None:
                 raise MineruError(
                     f"结果包中没有 Markdown，包含：{names[:10]}{'...' if len(names) > 10 else ''}"
                 )
-            with zf.open(candidates[0]) as src, tmp.open("wb") as dst:
-                shutil.copyfileobj(src, dst)
-        os.replace(tmp, out_md)
+            _write_zip_member(zf, candidates[0], out_md)
     except zipfile.BadZipFile as exc:
         raise MineruError(f"结果包损坏：{exc}") from exc
     except OSError as exc:
-        _safe_unlink(tmp)
-        raise MineruError(f"写入 Markdown 失败：{exc}（目标路径不可写或磁盘已满）") from exc
+        # 结果包被人抢先删了（同名输出的另一行在清理临时文件）等情况：
+        # 引擎对外只抛 MineruError，裸异常会绕过所有错误文案
+        raise MineruError(f"读取结果包失败：{exc}") from exc
+
+
+def _extract_sidecars(zip_path: Path, out_md: Path, formats: list[str],
+                      progress: ProgressCb | None = None) -> None:
+    """把请求过的额外格式写到 md 旁边（a.md → a.docx）。
+
+    服务端没给出某个格式时静默跳过：副格式缺失不该把已经成功的转换判为失败。
+    目标已存在时也跳过并说明原因——.md 是程序自己的产物，覆盖是既定语义；
+    但 a.html / a.docx 很可能就是用户自己的文件，绝不能悄悄盖掉。
+    任何异常都归一化成 MineruError，交给调用方按“单个文件失败”处理，
+    否则一个坏 zip 会把同批其余 49 个文件一起带走。
+    """
+    if not formats:
+        return
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            names = zf.namelist()
+            for fmt in formats:
+                member, ext = SIDECAR_FILES[fmt]
+                found = next((n for n in names if n == member or n.endswith("/" + member)), None)
+                if not found:
+                    continue
+                dest = out_md.with_suffix(ext)
+                if dest.exists():
+                    _report(progress, f"未覆盖已存在的 {dest.name}（如需重新生成请先移开它）")
+                    app_log.get().warning(
+                        "额外输出格式 %s 未生成：%s 已存在，未覆盖", fmt, dest.name)
+                    continue
+                _write_zip_member(zf, found, dest)
+    except MineruError:
+        raise
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise MineruError(f"读取副格式失败：{exc}") from exc
 
 
 def _report(progress: ProgressCb | None, msg: str) -> None:

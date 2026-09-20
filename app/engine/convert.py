@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -173,18 +174,28 @@ def convert_file(
             continue
         _report(progress, f"{source.name}：转换第 {i}/{total} 段（第 {s}-{e} 页）")
         try:
-            client.convert(source, part, page_ranges=f"{s}-{e}", cancel_check=cancel_check)
+            client.convert(
+                source, part, page_ranges=f"{s}-{e}", cancel_check=cancel_check, write_sidecars=False
+            )
         except MineruError as exc:
             if exc.code not in _RETRY_CODES:
                 raise
             _report(progress, f"{source.name}：第 {i}/{total} 段失败，重试一次…")
             _SLEEP(CHUNK_RETRY_WAIT)  # M2：退避后再提交，避免立即重发
-            client.convert(source, part, page_ranges=f"{s}-{e}", cancel_check=cancel_check)
+            client.convert(
+                source, part, page_ranges=f"{s}-{e}", cancel_check=cancel_check, write_sidecars=False
+            )
 
     _merge(parts, out_md)
     for part in parts:
         part.unlink(missing_ok=True)
     _report(progress, f"{source.name}：完成（{pages} 页，{total} 段合并）")
+    if client.extra_formats:
+        # 分段请求额外格式只拿得到该段的内容，宁可明说没有，也不给半份
+        _report(
+            progress,
+            f"{source.name}：分段转换不支持额外输出格式，只生成了 Markdown",
+        )
     return out_md
 
 
@@ -197,13 +208,22 @@ def _part_done(part: Path) -> bool:
 
 
 def _merge(parts: list[Path], out_md: Path) -> None:
+    """原子合并：先写 .tmp 再替换。中途失败绝不能把上一次的好文件截断成半截。"""
+    tmp = out_md.with_name(out_md.name + ".tmp")
     try:
-        with out_md.open("wb") as dst:
+        with tmp.open("wb") as dst:
             for idx, part in enumerate(parts):
                 if idx:
                     dst.write(b"\n\n")
                 dst.write(part.read_bytes())
+            dst.flush()
+            os.fsync(dst.fileno())
+        os.replace(tmp, out_md)
     except OSError as exc:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise MineruError(f"合并分段失败：{exc}。分段文件已保留，重试可续跑。") from exc
 
 

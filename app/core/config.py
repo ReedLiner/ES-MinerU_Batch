@@ -132,16 +132,27 @@ def _dpapi_unprotect(blob: bytes) -> bytes | None:
 # MinerU 支持的文档语言（API language 参数的可选子集）
 LANGUAGES = {
     "ch": "中英文（默认）",
+    "ch_server": "中英文服务版（支持繁体/手写体）",
     "en": "英文",
     "chinese_cht": "繁体中文",
     "japan": "日文",
     "korean": "韩文",
     "latin": "拉丁语系（法/德/西等）",
     "cyrillic": "西里尔语系（俄文等）",
+    "east_slavic": "东斯拉夫语系（俄/乌/白俄）",
     "arabic": "阿拉伯语系",
+    "el": "希腊文",
+    "th": "泰文",
 }
 
-MAX_BATCH_FILES = 50  # MinerU 单次任务最多 50 个文件
+MAX_BATCH_FILES = 50  # MinerU 单次申请上传链接最多 50 个（实测超了回 429 “50 files/min”）
+
+# API 参数名 -> 设置界面文案（2026-09-18 实测：zip 里对应 full.docx / full.html / full.tex）
+EXTRA_FORMATS = {
+    "docx": "Word (.docx)",
+    "html": "网页 (.html)",
+    "latex": "LaTeX (.tex)",
+}
 
 DEFAULT_SETTINGS = {
     "is_ocr": False,
@@ -150,6 +161,7 @@ DEFAULT_SETTINGS = {
     "rename_duplicates": False,  # 同名输出自动加序号，而不是覆盖
     "batch_size": MAX_BATCH_FILES,  # 1 = 逐个转换（关闭批量提速）
     "auto_open": True,         # 全部完成后自动打开输出文件夹
+    "extra_formats": [],       # 除 Markdown 外还要哪些格式；默认关闭（是否额外扣额度官方未说明）
 }
 
 
@@ -168,9 +180,9 @@ def _restore_from_bak() -> dict:
     if not bak.exists():
         return {}
     try:
-        data = json.loads(bak.read_text(encoding="utf-8"))
+        data = json.loads(bak.read_bytes().decode("utf-8-sig"))
         return data if isinstance(data, dict) else {}
-    except (json.JSONDecodeError, OSError):
+    except (ValueError, OSError):  # ValueError 同时涵盖 JSONDecodeError 与 UnicodeDecodeError
         return {}
 
 
@@ -178,13 +190,20 @@ def _read_config() -> dict:
     if not CONFIG_PATH.exists():
         return {}
     try:
-        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        data = json.loads(CONFIG_PATH.read_bytes().decode("utf-8-sig"))
         return data if isinstance(data, dict) else {}
-    except json.JSONDecodeError:
+    except ValueError:
+        # 既可能是 JSON 坏了，也可能是整份文件的编码不对（如 PowerShell 写出的 UTF-16）
         _quarantine_corrupt()
         restored = _restore_from_bak()
         if restored:
             app_log.get().error("配置已从备份 %s 恢复", _bak_path().name)
+            # 恢复结果必须马上落盘：否则下一次读又变成空的（设置悄悄退回默认，
+            # 输出目录回到源文件旁），而且任何一次保存都会拿残缺内容覆盖唯一的备份。
+            try:
+                _write_config(restored)
+            except OSError:
+                app_log.get().error("恢复出的配置写回失败：%s", CONFIG_PATH)
         return restored
     except OSError:
         return {}
@@ -270,6 +289,7 @@ def clear_key() -> None:
 def load_settings() -> dict:
     """读取转换参数（OCR / 语言）；缺失或值非法时回退默认。"""
     result = dict(DEFAULT_SETTINGS)
+    result["extra_formats"] = list(result["extra_formats"])  # 默认值里的列表是可变对象，别共享
     s = _read_config().get(SETTINGS_FIELD)
     if isinstance(s, dict):
         if isinstance(s.get("is_ocr"), bool):
@@ -284,6 +304,11 @@ def load_settings() -> dict:
             result["batch_size"] = s["batch_size"]
         if isinstance(s.get("auto_open"), bool):
             result["auto_open"] = s["auto_open"]
+        raw_formats = s.get("extra_formats")
+        if isinstance(raw_formats, list):
+            result["extra_formats"] = sorted({
+                f for f in raw_formats if isinstance(f, str) and f in EXTRA_FORMATS
+            })
     return result
 
 
@@ -295,6 +320,7 @@ def save_settings(settings: dict) -> None:
     rename_duplicates = settings.get("rename_duplicates", DEFAULT_SETTINGS["rename_duplicates"])
     batch_size = settings.get("batch_size", DEFAULT_SETTINGS["batch_size"])
     auto_open = settings.get("auto_open", DEFAULT_SETTINGS["auto_open"])
+    extra_formats = settings.get("extra_formats", DEFAULT_SETTINGS["extra_formats"])
 
     if not isinstance(is_ocr, bool):
         raise ValueError("OCR 开关必须为布尔值")
@@ -308,6 +334,10 @@ def save_settings(settings: dict) -> None:
         raise ValueError(f"每批文件数必须在 1-{MAX_BATCH_FILES} 之间")
     if not isinstance(auto_open, bool):
         raise ValueError("自动打开设置必须为布尔值")
+    if not isinstance(extra_formats, (list, tuple)) or any(
+        f not in EXTRA_FORMATS for f in extra_formats
+    ):
+        raise ValueError("额外输出格式只能是 docx / html / latex 的组合")
 
     with _config_lock():
         data = _read_config()
@@ -318,6 +348,7 @@ def save_settings(settings: dict) -> None:
             "rename_duplicates": rename_duplicates,
             "batch_size": batch_size,
             "auto_open": auto_open,
+            "extra_formats": sorted(set(extra_formats)),
         }
         _write_config(data)
 

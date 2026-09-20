@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 
 from app.core.collect import collect_paths
 from app.core.config import load_key, load_settings
+from app.engine.client import clean_stale_scratch
 from app.ui.settings_dialog import SettingsDialog
 from app.ui.task_widgets import DropZone, TaskRow
 from app.ui.theme import ACCENT
@@ -148,6 +149,7 @@ class MainWindow(QMainWindow):
             if (os.path.normcase(str(t.source)), os.path.normcase(str(t.output_md))) not in existing
         ]
         for t in fresh:
+            clean_stale_scratch(t.output_md)   # 清掉上次强杀留下的同名残骸
             row = TaskRow(t, self._next_id)
             self._next_id += 1
             row.cancel_requested.connect(self._on_row_cancel)
@@ -156,7 +158,8 @@ class MainWindow(QMainWindow):
             self._rows_by_id[row.row_id] = row
             row.adjustSize()
             hint = row.sizeHint()
-            hint.setHeight(max(hint.height(), 66))  # 兜底行高，避免状态文字被裁切
+            hint.setHeight(max(hint.height(), 72))  # 兜底行高，避免 15px 下状态文字/按钮被裁切
+            hint.setWidth(self._row_width())        # 宽度跟视口走，长路径不再把按钮挤出可视区
             item = QListWidgetItem()
             item.setSizeHint(hint)
             self.task_list.addItem(item)
@@ -214,6 +217,7 @@ class MainWindow(QMainWindow):
             is_ocr=settings["is_ocr"],
             language=settings["language"],
             batch_size=settings["batch_size"],
+            extra_formats=settings["extra_formats"],
         )
         worker.task_started.connect(self._on_task_started)
         worker.task_progress.connect(self._on_task_progress)
@@ -337,6 +341,25 @@ class MainWindow(QMainWindow):
 
     # ---------- 其他 ----------
 
+    def _row_width(self) -> int:
+        """任务行宽度 = 列表视口宽度。行内文字按像素省略，所以绝不出现横向滚动。"""
+        return max(self.task_list.viewport().width() - 2, 320)
+
+    def _sync_row_widths(self) -> None:
+        width = self._row_width()
+        for index in range(self.task_list.count()):
+            item = self.task_list.item(index)
+            if item is None:
+                continue
+            hint = item.sizeHint()
+            if hint.width() != width:
+                hint.setWidth(width)
+                item.setSizeHint(hint)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._sync_row_widths()   # 用户拖窗口边缘时，行要跟着变窄/变宽
+
     def closeEvent(self, event) -> None:
         """转换进行中关闭窗口：先确认，再安全收尾线程，避免 Qt 崩溃。"""
         self._tray_timer.stop()
@@ -344,8 +367,6 @@ class MainWindow(QMainWindow):
             self._tray.setVisible(False)
         except RuntimeError:
             pass
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.cancel_all()
         worker = self._worker
         if worker is not None and worker.isRunning():
             ret = QMessageBox.question(
@@ -358,6 +379,8 @@ class MainWindow(QMainWindow):
             if ret != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
+            # 必须等用户确认之后再动队列：先 cancel_all() 会让“不退出”也把队列清空
+            worker.cancel_all()
             for signal, slot in (
                 (worker.task_started, self._on_task_started),
                 (worker.task_progress, self._on_task_progress),
@@ -371,8 +394,8 @@ class MainWindow(QMainWindow):
                     pass
             worker.requestInterruption()
             worker.quit()
-            if not worker.wait(3000):
-                worker.terminate()
+            if not worker.wait(10000):   # 给正在跑的上传/轮询足够时间响应"放弃"
+                worker.terminate()       # 最后手段：只会留下 .tmp，不会污染成品（全程原子替换）
                 worker.wait(2000)
             self._worker = None
         event.accept()

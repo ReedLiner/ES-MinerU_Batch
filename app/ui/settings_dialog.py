@@ -4,9 +4,8 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtCore import QUrl
-from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -17,11 +16,14 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
+    QWidget,
 )
 
 from app.core import app_log
 from app.core.config import (
+    EXTRA_FORMATS,
     LANGUAGES,
     MAX_BATCH_FILES,
     clear_key,
@@ -44,8 +46,17 @@ class SettingsDialog(QDialog):
         self.setModal(True)
         self.setMinimumWidth(460)
 
-        layout = QVBoxLayout(self)
-        layout.setSpacing(10)
+        # 内容装进滚动区：小屏幕（如 1080p@200%，逻辑高仅 ~540）上否则"保存/关闭"会被顶出屏幕
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        body = QWidget()
+        layout = QVBoxLayout(body)
+        layout.setSpacing(8)
 
         title = QLabel("MinerU API Key")
         title.setObjectName("appTitle")
@@ -113,18 +124,40 @@ class SettingsDialog(QDialog):
         self.rename_check = QCheckBox("同名输出自动加序号（a.md、a(1).md），不覆盖")
         layout.addWidget(self.rename_check)
 
+        fmt_row = QHBoxLayout()
+        fmt_row.addWidget(QLabel("额外输出格式"))
+        self.format_checks: dict[str, QCheckBox] = {}
+        for code, label in EXTRA_FORMATS.items():
+            check = QCheckBox(label)
+            self.format_checks[code] = check
+            fmt_row.addWidget(check)
+        fmt_row.addStretch(1)
+        layout.addLayout(fmt_row)
+
+        fmt_hint = QLabel("勾选后在 .md 旁边生成同名文件；是否多占额度官方未说明，按需勾选。")
+        fmt_hint.setObjectName("subtle")
+        fmt_hint.setWordWrap(True)
+        layout.addWidget(fmt_hint)
+
         self.batch_check = QCheckBox("批量提速：一次最多 50 个文件一起提交（大 PDF / HTML 仍逐个转换）")
         layout.addWidget(self.batch_check)
 
         self.auto_open_check = QCheckBox("全部完成后自动打开输出文件夹")
         layout.addWidget(self.auto_open_check)
 
-        note = QLabel("以上设置对新开始的转换任务生效；批量提速不会影响额度（按文件计费）。")
+        note = QLabel(
+            "以上设置对新开始的转换任务生效；批量提速不会影响额度（按文件计费）。\n"
+            "额外输出格式是否多占额度，官方未说明，按需勾选即可。"
+        )
         note.setObjectName("subtle")
         note.setWordWrap(True)
         layout.addWidget(note)
 
+        scroll.setWidget(body)
+        outer.addWidget(scroll, 1)
+
         buttons = QHBoxLayout()
+        buttons.setContentsMargins(14, 6, 14, 12)
         log_btn = QPushButton("打开日志")
         log_btn.clicked.connect(self._open_log)
         buttons.addWidget(log_btn)
@@ -138,9 +171,17 @@ class SettingsDialog(QDialog):
         buttons.addWidget(clear_btn)
         buttons.addStretch(1)
         buttons.addWidget(close_btn)
-        layout.addLayout(buttons)
+        outer.addLayout(buttons)   # 按钮在滚动区之外：窗口再矮也点得到
 
+        screen = self.screen() or QApplication.primaryScreen()
+        avail = screen.availableGeometry().height() if screen is not None else 720
+        self.setMaximumHeight(avail - 24)
         self._refresh()
+
+        # 有了滚动区，layout 的 sizeHint 只按最小需求给高（一屏装得下也照样半空），
+        # 所以打开时主动长到「内容完整高度 + 按钮行」，装不下再交给滚动区。
+        want = body.sizeHint().height() + buttons.sizeHint().height() + 16
+        self.resize(self.width(), max(self.sizeHint().height(), min(want, avail - 24)))
 
     @staticmethod
     def _separator() -> QFrame:
@@ -159,6 +200,9 @@ class SettingsDialog(QDialog):
             self.lang_combo.setCurrentIndex(idx)
         self.out_edit.setText(settings["output_dir"])
         self.rename_check.setChecked(settings["rename_duplicates"])
+        chosen = set(settings["extra_formats"])
+        for code, check in self.format_checks.items():
+            check.setChecked(code in chosen)
         self.batch_check.setChecked(settings["batch_size"] > 1)
         self.auto_open_check.setChecked(settings["auto_open"])
 
@@ -194,6 +238,7 @@ class SettingsDialog(QDialog):
                 "language": self.lang_combo.currentData(),
                 "output_dir": self.out_edit.text().strip(),
                 "rename_duplicates": self.rename_check.isChecked(),
+                "extra_formats": [c for c in EXTRA_FORMATS if self.format_checks[c].isChecked()],
                 "batch_size": MAX_BATCH_FILES if self.batch_check.isChecked() else 1,
                 "auto_open": self.auto_open_check.isChecked(),
             })

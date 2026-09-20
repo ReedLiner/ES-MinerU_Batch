@@ -19,6 +19,7 @@ from app.core.config import load_key
 from app.engine.errors import redact
 from app.ui.main_window import MainWindow
 from app.ui.settings_dialog import SettingsDialog
+from app.ui import theme
 from app.ui.theme import APP_QSS
 
 
@@ -38,12 +39,10 @@ def _install_excepthook() -> None:
 
 
 def _apply_font(app: QApplication) -> None:
-    """字体：拉丁字符用 Segoe UI（Variable），中文回退微软雅黑，观感更清爽。"""
+    """字体取自 theme 常量：样式表的 `*` 规则优先级更高，两处必须一致。"""
     font = QFont()
-    font.setFamilies([
-        "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei",
-    ])
-    font.setPixelSize(13)
+    font.setFamilies(theme.FONT_FAMILIES)
+    font.setPixelSize(theme.FONT_PIXEL_SIZE)
     font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
     app.setFont(font)
 

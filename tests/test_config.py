@@ -106,6 +106,21 @@ def quararantine_exists(items) -> bool:
     return len(items) >= 1
 
 
+def test_restored_config_is_persisted_at_once(cfg_path):
+    """从备份恢复必须立刻落盘：否则下一次读又退回默认值（输出目录悄悄变回源文件旁），
+    而任何一次保存都会用「只有设置、没有 Key」的内容覆盖掉唯一的备份。"""
+    config.save_key("sk-abc")
+    config.save_settings({**config.DEFAULT_SETTINGS, "output_dir": "D:/out"})
+    cfg_path.write_text("{not json", encoding="utf-8")
+
+    assert config.load_key() == "sk-abc"          # 第一次读：从备份恢复
+    assert config.load_key() == "sk-abc"          # 之后每一次读都要还在
+    assert config.load_settings()["output_dir"] == "D:/out"
+
+    config.save_settings({**config.DEFAULT_SETTINGS, "batch_size": 3})
+    assert config.load_key() == "sk-abc"          # 保存设置不能把 Key 挤掉
+
+
 def test_plain_key_auto_migrates(cfg_path):
     """H6：读到明文 Key 自动升级为加密存储。"""
     cfg_path.write_text(json.dumps({"api_key": "sk-legacy-plain"}), encoding="utf-8")
@@ -183,3 +198,46 @@ def test_settings_garbage_values_fall_back(cfg_path):
         encoding="utf-8",
     )
     assert config.load_settings() == config.DEFAULT_SETTINGS
+
+
+def test_language_options_cover_server_variants():
+    """官方 language 取值表比界面现有 8 项更长；这几个对中文用户最实用。"""
+    for code in ("ch_server", "east_slavic", "el", "th"):
+        assert code in config.LANGUAGES, code
+
+
+def test_ch_server_language_round_trips(cfg_path):
+    config.save_settings({**config.DEFAULT_SETTINGS, "language": "ch_server"})
+    assert config.load_settings()["language"] == "ch_server"
+
+
+def test_extra_formats_menu_matches_verified_zip_names():
+    assert set(config.EXTRA_FORMATS) == {"docx", "html", "latex"}
+
+
+def test_extra_formats_defaults_to_off(cfg_path):
+    assert config.DEFAULT_SETTINGS["extra_formats"] == []
+    assert config.load_settings()["extra_formats"] == []
+
+
+def test_extra_formats_round_trip_is_stable(cfg_path):
+    config.save_settings({**config.DEFAULT_SETTINGS, "extra_formats": ["latex", "docx"]})
+    assert config.load_settings()["extra_formats"] == ["docx", "latex"]
+
+
+def test_extra_formats_rejects_unknown_format(cfg_path):
+    with pytest.raises(ValueError):
+        config.save_settings({**config.DEFAULT_SETTINGS, "extra_formats": ["exe"]})
+
+
+def test_extra_formats_garbage_falls_back(cfg_path):
+    cfg_path.write_text(json.dumps({"settings": {"extra_formats": "docx"}}), encoding="utf-8")
+    assert config.load_settings()["extra_formats"] == []
+
+
+def test_non_utf8_config_does_not_crash(cfg_path):
+    """PowerShell 5.1 的 Out-File 默认写 UTF-16。以前 UnicodeDecodeError 会绕过
+    损坏隔离逻辑，让程序启动即崩，界面都出不来。"""
+    cfg_path.write_bytes('{"settings": {"is_ocr": true}}'.encode("utf-16"))
+    assert config.load_settings() == config.DEFAULT_SETTINGS
+    assert config.load_key() is None

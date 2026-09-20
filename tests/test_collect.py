@@ -13,6 +13,24 @@ def test_is_supported(tmp_path):
     assert not is_supported(t)
 
 
+def test_gif_accepted_and_jp2_rejected(tmp_path):
+    """2026-09-18 实测：.gif 能正常解析出 full.md；.jp2 虽然写在官方支持列表里，
+    服务端实际回 failed / 'unsupported file type'，所以不能放进来。
+    """
+    assert ".gif" in SUPPORTED_EXTS
+    assert ".jp2" not in SUPPORTED_EXTS
+
+    gif = tmp_path / "a.gif"
+    gif.write_bytes(b"x")
+    assert is_supported(gif)
+
+    jp2 = tmp_path / "a.jp2"
+    jp2.write_bytes(b"x")
+    tasks, skipped, _collisions, _errors = collect_paths([jp2])
+    assert tasks == []
+    assert skipped == [jp2]
+
+
 def test_supported_exts_cover_spec():
     for ext in [".pdf", ".docx", ".pptx", ".xlsx", ".png", ".jpg", ".html"]:
         assert ext in SUPPORTED_EXTS

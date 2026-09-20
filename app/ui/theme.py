@@ -1,4 +1,17 @@
-"""暖纸陶浅色主题（参考 Claude 设计语言：暖米色纸感 + 珊瑚陶土色）。"""
+"""暖纸陶浅色主题（参考 Claude 设计语言：暖米色纸感 + 珊瑚陶土色）。
+
+字体只在这里声明一次：样式表的 `*` 规则优先级高于 app.setFont()，
+两处各写一份会导致 main.py 的设置被静默覆盖（历史上踩过）。
+"""
+
+# 英文/数字用 Times New Roman，中文用宋体；雅黑兜底生僻字（宋体缺字）
+FONT_FAMILIES = ["Times New Roman", "SimSun", "宋体", "Microsoft YaHei UI", "Microsoft YaHei"]
+FONT_PIXEL_SIZE = 15
+SMALL_FONT_SIZE = FONT_PIXEL_SIZE - 2   # 次要说明文字
+TITLE_FONT_SIZE = FONT_PIXEL_SIZE + 4   # 窗口标题
+DROP_FONT_SIZE = FONT_PIXEL_SIZE + 1    # 拖拽区主句
+
+_FONT_FAMILY_CSS = ", ".join(f'"{f}"' for f in FONT_FAMILIES) + ", sans-serif"
 
 BG = "#faf9f5"
 CARD = "#f0ebe2"
@@ -19,15 +32,15 @@ BAR_BG = "#e6dfd4"
 
 APP_QSS = f"""
 * {{
-    font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
-    font-size: 13px;
+    font-family: {_FONT_FAMILY_CSS};
+    font-size: {FONT_PIXEL_SIZE}px;
 }}
 QWidget {{
     background: {BG};
     color: {TEXT};
 }}
 QLabel#appTitle {{
-    font-size: 19px;
+    font-size: {TITLE_FONT_SIZE}px;
     font-weight: 600;
     letter-spacing: 0.3px;
     color: {TEXT};
@@ -56,11 +69,14 @@ QLabel#dropZone {{
     border: 2px dashed {BTN_BORDER};
     border-radius: 12px;
     color: {SUBTLE};
-    font-size: 14px;
+    font-size: {DROP_FONT_SIZE}px;
 }}
 QLabel#dropZone[hover="true"] {{
     border-color: {ACCENT};
     color: {ACCENT_DEEP};
+}}
+QPushButton#rowBtn {{
+    padding: 1px 10px;
 }}
 QFrame#brandMark {{
     background: {ACCENT};

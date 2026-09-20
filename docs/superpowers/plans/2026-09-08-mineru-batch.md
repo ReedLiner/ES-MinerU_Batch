@@ -1,6 +1,18 @@
 # MinerU Batch Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **⚠ 已归档（2026-09-12）：本计划的 11 个 Task 已全部执行完毕，程序当前为 v1.3.0。**
+>
+> **不要按本文档写代码或重新执行本计划。** 下面每个 Task 内嵌的代码片段是**初版实现**，此后经过 6 轮迭代已大幅改变，例如：
+>
+> - `collect_paths()` 现在返回 **4 元组**（多出"无法访问的路径"），且不再输出到 `documents_dir()`（该函数已删除）
+> - `masked()` 现在只返回 `sk-****`，不再是 `"sk-a****"`
+> - `MineruClient` 增加了指数退避重试、`cancel_check` 取消、`convert_batch()` 批量提交、https 强制校验
+> - `convert.py` 增加了自适应分段、页数缓存、`convert_many()` 批量编排
+> - Key 改为 DPAPI 加密存储，配置文件改为原子写 + 跨进程锁
+> - 主题已从深色改为暖纸陶浅色
+>
+> 本文仅作为**初版实施过程的历史记录**保留。当前行为请以代码和 `README.zh-CN.md` 为准；设计与实现的完整差异对照见
+> `docs/superpowers/specs/2026-09-08-mineru-batch-design.md` 顶部的「原设计 vs 当前实现」一节。
 
 **Goal:** 实现一个 Windows 桌面小工具：拖入文件/文件夹 → 调用 MinerU 精准解析 API → 产出与源文件同名的 full Markdown；打包为单文件 exe 分发给任意用户。
 
