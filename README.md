@@ -4,6 +4,10 @@
 
 Drag & drop PDF / Word / PPT / Excel / images / HTML into the window and get Markdown automatically — powered by the MinerU parsing API.
 
+**Download:** get the Windows `.exe` from [Releases](https://github.com/ReedLiner/ES-MinerU_Batch/releases/latest) — it is the `ES.MinerU.Batch-1.3.1.exe` file under **Assets** at the bottom of the page. Nothing to install.
+
+> First run: because the exe is not code-signed, Windows may show a blue "Windows protected your PC" screen. Click **More info → Run anyway**.
+
 ## For Users (the `.exe`)
 
 1. Double-click `ES MinerU Batch.exe` — nothing to install. The window edges can be dragged to resize; launching a second instance shows an "already running" notice.

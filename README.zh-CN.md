@@ -4,6 +4,10 @@
 
 把 PDF / Word / PPT / Excel / 图片 / HTML 拖进窗口，自动转成 Markdown（基于 MinerU 精准解析 API）。
 
+**下载：** 到 [Releases 页面](https://github.com/ReedLiner/ES-MinerU_Batch/releases/latest)，拉本页最下方 **Assets** 里的 `ES.MinerU.Batch-1.3.1.exe`，免安装、双击即用。
+
+> 首次运行如遇蓝色提示「Windows 已保护你的电脑」（因为程序没有做代码签名），点 **更多信息 → 仍要运行** 即可打开。
+
 ## 使用者（拿到 exe 的人）
 
 1. 双击 `ES MinerU Batch.exe`（无需安装任何东西）。窗口边缘可自由拖拽缩放；重复启动会提示"已在运行"。
