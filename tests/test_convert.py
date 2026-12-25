@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import pytest
@@ -5,6 +6,7 @@ from pypdf import PdfWriter
 
 from app.engine import convert as convert_mod
 from app.engine.convert import (
+    already_converted,
     can_batch,
     chunk_size_for,
     convert_file,
@@ -89,6 +91,21 @@ class FlakyClient(FakeClient):
             self.fail_times -= 1
             self.calls.append({"page_ranges": kwargs.get("page_ranges"), "failed": True})
             raise MineruError("临时故障", code="NETWORK")
+        return super().convert(*args, **kwargs)
+
+
+class ServerFailClient(FakeClient):
+    """前 N 次调用模拟服务端判定任务失败（parsing failed），用于验证分段重试。"""
+
+    def __init__(self, fail_times: int = 1):
+        super().__init__()
+        self.fail_times = fail_times
+
+    def convert(self, *args, **kwargs):
+        if self.fail_times > 0:
+            self.fail_times -= 1
+            self.calls.append({"page_ranges": kwargs.get("page_ranges"), "failed": True})
+            raise MineruError("转换失败：MinerU 解析失败，请稍后重试", code="SERVER_FAILED")
         return super().convert(*args, **kwargs)
 
 
@@ -191,6 +208,39 @@ def test_chunk_failure_retries_once(tmp_path, monkeypatch):
     # 第 1 段失败后自动重试一次（先退避 ≥2s），再继续第 2 段
     assert [c["page_ranges"] for c in client.calls] == ["1-200", "1-200", "201-201"]
     assert sleeps and sleeps[0] >= 2
+
+
+def test_chunk_server_failure_is_retried_once(tmp_path, monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(convert_mod, "_SLEEP", lambda s: sleeps.append(s))
+    src = _make_pdf(tmp_path / "r.pdf", 201)
+    client = ServerFailClient(fail_times=1)
+    out = convert_file(src, tmp_path / "r.md", client)
+    # 服务端偶发 "parsing failed" 与网络抖动同等对待：退避后只重试失败的这一段
+    assert [c["page_ranges"] for c in client.calls] == ["1-200", "1-200", "201-201"]
+    assert sleeps and sleeps[0] >= 2
+    assert out.read_bytes() == b"content-1-200\n\ncontent-201-201"
+    assert not list(tmp_path.glob("r.part*.md"))  # 合并后分段文件已清理
+
+
+def test_chunk_server_failure_gives_up_after_one_retry(tmp_path, monkeypatch):
+    monkeypatch.setattr(convert_mod, "_SLEEP", lambda s: None)
+    src = _make_pdf(tmp_path / "r.pdf", 201)
+    client = ServerFailClient(fail_times=9)
+    with pytest.raises(MineruError, match="解析失败") as ei:
+        convert_file(src, tmp_path / "r.md", client)
+    assert len(client.calls) == 2  # 1 次 + 1 次重试，绝不无限重试
+    assert ei.value.code == "SERVER_FAILED"
+    assert not (tmp_path / "r.md").exists()  # 没有合并出半份结果
+
+
+def test_small_pdf_server_failure_is_not_retried(tmp_path):
+    """护栏：重试范围只扩大到分段任务，普通单文件遇服务端失败仍不重试。"""
+    src = _make_pdf(tmp_path / "s.pdf", 20)
+    client = ServerFailClient(fail_times=9)
+    with pytest.raises(MineruError, match="解析失败"):
+        convert_file(src, tmp_path / "s.md", client)
+    assert len(client.calls) == 1
 
 
 def test_page_count_cached(tmp_path):
@@ -342,3 +392,36 @@ def test_cancel_between_chunks_keeps_parts(tmp_path):
     assert (tmp_path / "k.part1.md").exists()
     assert not (tmp_path / "k.part2.md").exists()
     assert not (tmp_path / "k.md").exists()
+
+
+def test_already_converted_requires_output_at_least_as_new_as_source(tmp_path):
+    """输出比源文件旧 = 源文件后来改过，必须重转，不能拿旧 Markdown 冒充新结果。"""
+    src = tmp_path / "a.pdf"
+    src.write_bytes(b"new")
+    out = tmp_path / "a.md"
+    out.write_bytes(b"# old")
+    old = src.stat().st_mtime - 3600
+    os.utime(out, (old, old))
+    assert already_converted(src, out) is False
+    fresh = src.stat().st_mtime + 10
+    os.utime(out, (fresh, fresh))
+    assert already_converted(src, out) is True
+
+
+def test_already_converted_rejects_missing_and_empty(tmp_path):
+    src = tmp_path / "a.pdf"
+    src.write_bytes(b"x")
+    assert already_converted(src, tmp_path / "gone.md") is False
+    empty = tmp_path / "a.md"
+    empty.write_bytes(b"")                       # 0 字节通常是上次被强杀的残骸
+    assert already_converted(src, empty) is False
+
+
+def test_already_converted_is_false_when_the_source_cannot_be_read(tmp_path):
+    """源文件 stat 都不到的时候绝不能标成「已跳过」——那等于让用户的文件悄悄消失。
+    返回 False 把它交给正常流程，那里有「文件不存在或无法访问」的明确报错。"""
+    out = tmp_path / "a.md"
+    out.write_bytes(b"# ok")
+    assert already_converted(tmp_path / "gone.pdf", out) is False
+    locked = tmp_path / "子目录不存在" / "b.pdf"
+    assert already_converted(locked, out) is False

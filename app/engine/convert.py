@@ -17,7 +17,8 @@ from app.engine.client import HTML_EXTS, MineruClient, ProgressCb
 from app.engine.errors import MineruError, friendly_message
 
 CHUNK_SIZE = 200  # MinerU 单次任务页数上限
-_RETRY_CODES = ("NETWORK", "TIMEOUT", "-60006")  # 分段失败后值得重试的错误
+# SERVER_FAILED：服务端偶发 "parsing failed"，重投一次多半能过；文件本身有问题时一次也够止损
+_RETRY_CODES = ("NETWORK", "TIMEOUT", "-60006", "SERVER_FAILED")  # 分段失败后值得重试的错误
 CHUNK_RETRY_WAIT = 2.0  # 分段重试前先等一会（M2：避免立即提交全新任务）
 
 _SLEEP = time.sleep  # 测试可替换
@@ -40,6 +41,22 @@ def can_batch(source: Path) -> bool:
     except MineruError:
         return False
     return pages <= CHUNK_SIZE
+
+
+def already_converted(source: Path, out_md: Path) -> bool:
+    """这个文件是不是已经转好了（可以跳过、不必再花一次额度）。
+
+    三个条件同时成立才算：输出存在、非空、且不早于源文件——
+    输出比源文件旧说明文件后来改过，拿旧 Markdown 交差就是静默给错内容。
+    任何一侧读不到都返回 False：宁可重转一次，也不能把没转的文件标成"已跳过"
+    让用户以为它成功了；真正的读取失败会由转换流程给出明确报错。
+    """
+    try:
+        src_mtime = Path(source).stat().st_mtime
+        st = Path(out_md).stat()
+    except OSError:
+        return False
+    return st.st_size > 0 and st.st_mtime >= src_mtime
 
 
 def plan_chunks(pages: int, size: int = CHUNK_SIZE) -> list[tuple[int, int]]:

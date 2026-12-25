@@ -6,11 +6,15 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-SUPPORTED_EXTS = {
-    ".pdf", ".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx",
-    ".png", ".jpg", ".jpeg", ".bmp", ".webp", ".gif", ".html", ".htm",
-}
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".gif"}
+DOCUMENT_EXTS = {".pdf", ".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx", ".html", ".htm"}
+SUPPORTED_EXTS = IMAGE_EXTS | DOCUMENT_EXTS
 # 官方列表里的 .jp2 不收：2026-09-18 实测服务端回 failed / "unsupported file type"
+
+
+def is_image(path: Path) -> bool:
+    """图片按 1 页计入页数账本（MinerU 就是把一张图当一页解析的）。"""
+    return Path(path).suffix.lower() in IMAGE_EXTS
 
 
 @dataclass(frozen=True)

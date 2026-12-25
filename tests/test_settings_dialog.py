@@ -37,6 +37,23 @@ def test_dialog_checks_saved_formats(qapp, cfg_path):
     assert not dlg.format_checks["latex"].isChecked()
 
 
+def test_dialog_roundtrips_skip_existing(qapp, cfg_path):
+    """界面上没有开关的设置等于没有：用户想强制重转时必须能关掉「跳过已转换」。"""
+    from app.ui.settings_dialog import SettingsDialog
+
+    dlg = SettingsDialog()
+    assert dlg.skip_check.isChecked()                  # 默认开：省额度
+    dlg.skip_check.setChecked(False)
+    dlg._save()
+    assert load_settings()["skip_existing"] is False
+
+    again = SettingsDialog()
+    assert not again.skip_check.isChecked()
+    again.skip_check.setChecked(True)
+    again._save()
+    assert load_settings()["skip_existing"] is True
+
+
 def test_dialog_save_writes_checked_formats(qapp, cfg_path):
     from app.ui.settings_dialog import SettingsDialog
 

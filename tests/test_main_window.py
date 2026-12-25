@@ -29,6 +29,89 @@ class FakeWorker:
         self.cancelled = True
 
 
+class _Sig:
+    def __init__(self):
+        self.slots = []
+
+    def connect(self, fn):
+        self.slots.append(fn)
+
+    def emit(self, *args):
+        for fn in self.slots:
+            fn(*args)
+
+
+class RecordingWorker:
+    """假 worker：只记录主窗口有没有把每个信号接上、参数传了什么。"""
+
+    def __init__(self, items, key, parent=None, **kw):
+        self.items = list(items)
+        self.kw = kw
+        self.task_started = _Sig()
+        self.task_progress = _Sig()
+        self.task_finished = _Sig()
+        self.task_cancelled = _Sig()
+        self.task_skipped = _Sig()
+        self.all_done = _Sig()
+
+    def start(self):
+        pass
+
+
+def test_skipped_rows_are_wired_counted_and_clearable(qapp, cfg, tmp_path, monkeypatch):
+    """「已跳过」是一行新的终态：主窗口必须接上信号、把开关传到 worker、
+    在总结里单独交代，并且允许「清空已完成」把它收掉。"""
+    from app.ui import main_window as md
+
+    monkeypatch.setattr(md, "load_key", lambda: "sk-test")
+    monkeypatch.setattr(md, "ConvertWorker", RecordingWorker)
+    win = md.MainWindow()
+
+    src = tmp_path / "a.docx"
+    src.write_bytes(b"x")
+    (tmp_path / "a.md").write_bytes(b"# done")
+    win._on_paths([src])
+
+    worker = win._worker
+    assert isinstance(worker, RecordingWorker)
+    assert worker.kw.get("skip_existing") is True          # 设置要一路传到 worker
+    row = win._rows[0]
+    worker.task_skipped.emit(row.row_id, "已跳过：输出已存在，未消耗额度")
+    assert row.status == "已跳过"
+    assert win.overall.value() == 1                        # 总进度要往前走，否则卡在 0/N
+
+    win._on_all_done(0, 0, 0)
+    assert "跳过 1" in win.summary.text()
+    win._clear_finished()
+    assert win._rows == []
+
+
+def test_summary_shows_todays_page_estimate(qapp, cfg, tmp_path, monkeypatch):
+    """跑完必须当场看到今天用了多少页：官方 1000 页/日那条线只能靠这里提醒。"""
+    from app.core import app_log
+    from app.engine import quota
+    from app.ui import main_window as md
+
+    monkeypatch.setattr(app_log, "LOG_DIR", tmp_path / "logs")
+    win = md.MainWindow()
+    quota.add(1200)
+
+    win._on_all_done(3, 0, 0)
+
+    assert "今日 1200/1000 页" in win.summary.text()
+    assert "控制台" in win.summary.text()          # 要说明这是本机估算
+
+
+def test_file_picker_offers_every_supported_extension(qapp, cfg):
+    """过滤器漏扩展名就是「拖得进、点不进」（.gif 之前就漏了）。
+    判据：过滤器必须由 SUPPORTED_EXTS 生成，而不是另抄一份清单。"""
+    from app.core.collect import SUPPORTED_EXTS
+    from app.ui.main_window import PICKER_FILTER
+
+    for ext in sorted(SUPPORTED_EXTS):
+        assert f"*{ext}" in PICKER_FILTER, ext
+
+
 def test_close_prompts_before_cancelling_everything(qapp, cfg, monkeypatch):
     """复核发现：closeEvent 先 cancel_all() 再弹「确定退出吗」。
     用户选『不退出』时整条队列已经被清空，且无法恢复——不可逆的用户数据丢失。"""

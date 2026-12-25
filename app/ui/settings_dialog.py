@@ -124,6 +124,14 @@ class SettingsDialog(QDialog):
         self.rename_check = QCheckBox("同名输出自动加序号（a.md、a(1).md），不覆盖")
         layout.addWidget(self.rename_check)
 
+        self.skip_check = QCheckBox("跳过已转换的文件（输出 .md 已存在时不再提交，省额度）")
+        self.skip_check.setToolTip(
+            "官方每个账号每天只有 1000 页最高优先级额度，超过就排队靠后。\n"
+            "重拖同一个文件夹时，已经转好的文件默认不再重复提交。\n"
+            "要强制重转（比如换了模型、源文件改过）就取消勾选，或先删掉旧的 .md。"
+        )
+        layout.addWidget(self.skip_check)
+
         fmt_row = QHBoxLayout()
         fmt_row.addWidget(QLabel("额外输出格式"))
         self.format_checks: dict[str, QCheckBox] = {}
@@ -205,6 +213,7 @@ class SettingsDialog(QDialog):
             check.setChecked(code in chosen)
         self.batch_check.setChecked(settings["batch_size"] > 1)
         self.auto_open_check.setChecked(settings["auto_open"])
+        self.skip_check.setChecked(settings["skip_existing"])
 
     def _browse_output_dir(self) -> None:
         path = QFileDialog.getExistingDirectory(self, "选择统一输出目录")
@@ -241,6 +250,7 @@ class SettingsDialog(QDialog):
                 "extra_formats": [c for c in EXTRA_FORMATS if self.format_checks[c].isChecked()],
                 "batch_size": MAX_BATCH_FILES if self.batch_check.isChecked() else 1,
                 "auto_open": self.auto_open_check.isChecked(),
+                "skip_existing": self.skip_check.isChecked(),
             })
         except ValueError as exc:
             QMessageBox.warning(self, "提示", str(exc))

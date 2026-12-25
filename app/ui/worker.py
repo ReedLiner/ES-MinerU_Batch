@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import os
 import threading
 
 from PySide6.QtCore import QThread, Signal
 
 from app.core import app_log
 from app.core.collect import ConvertTask
+from app.engine import quota
 from app.engine.client import MineruClient
-from app.engine.convert import can_batch, convert_file, convert_many
+from app.engine.convert import already_converted, can_batch, convert_file, convert_many
 from app.engine.errors import MineruError, friendly_message, redact
 
 NOT_SUBMITTED_MSG = "已取消（尚未提交给 MinerU，不消耗额度）"
+SKIPPED_MSG = (
+    "已跳过：输出已存在，未消耗额度。"
+    "要重转请在设置里关掉「跳过已转换的文件」，或先删掉旧的 Markdown。"
+)
 
 
 class ConvertWorker(QThread):
@@ -22,6 +28,7 @@ class ConvertWorker(QThread):
     task_progress = Signal(int, str)
     task_finished = Signal(int, bool, str)
     task_cancelled = Signal(int, str)
+    task_skipped = Signal(int, str)
     all_done = Signal(int, int, int)
 
     def __init__(
@@ -33,6 +40,7 @@ class ConvertWorker(QThread):
         language: str = "ch",
         batch_size: int = 1,
         extra_formats: list[str] | None = None,
+        skip_existing: bool = True,
     ):
         super().__init__(parent)
         self._items = list(items)
@@ -42,6 +50,7 @@ class ConvertWorker(QThread):
         self._language = language or "ch"
         self._batch_size = max(1, int(batch_size or 1))
         self._extra_formats = list(extra_formats or [])
+        self._skip_existing = bool(skip_existing)
         self._current_id: int | None = None
         self._in_flight: set[int] = set()   # 批量组正在跑的行，用于「放弃」
         self._abandon = False
@@ -100,8 +109,14 @@ class ConvertWorker(QThread):
             self.all_done.emit(0, len(self._items), 0)
             return
 
-        ok = fail = cancelled = 0
+        ok = fail = cancelled = skipped = 0
         group: list[tuple[int, ConvertTask]] = []
+        # 同一个输出路径被本队列里的两行抢（默认「同名覆盖」）时一律不跳过：
+        # 第一行转完之后，第二行会被判成"已转好"，而它其实从未提交——那是静默丢文件。
+        claimed: dict[str, int] = {}
+        for _row_id, _task in self._items:
+            _key = os.path.normcase(str(_task.output_md))
+            claimed[_key] = claimed.get(_key, 0) + 1
 
         def flush_group() -> None:
             nonlocal ok, fail, cancelled
@@ -131,6 +146,11 @@ class ConvertWorker(QThread):
             for row_id, _ in rows:
                 self.task_started.emit(row_id)
             app_log.get().info("批量提交 %d 个文件", len(rows))
+            est = quota.estimate([t.source for _, t in rows])
+            note = quota.over_budget_note(est.pages, est.unknown)
+            if note:
+                self._report(rows, note)
+                app_log.get().info("页数预算提示：%s", note)
             try:
                 results = convert_many(
                     client,
@@ -176,6 +196,16 @@ class ConvertWorker(QThread):
                     self.task_cancelled.emit(row_id, NOT_SUBMITTED_MSG)
                     continue
 
+                if (self._skip_existing
+                        and claimed[os.path.normcase(str(task.output_md))] == 1
+                        and already_converted(task.source, task.output_md)):
+                    # 重拖同一个文件夹是最容易白花钱的动作：官方 1000 页/日之后降优先级，
+                    # 把付过的那一半再付一遍，整批就会突然变慢。
+                    skipped += 1
+                    app_log.get().info("跳过已转换：%s", task.output_md)
+                    self.task_skipped.emit(row_id, SKIPPED_MSG)
+                    continue
+
                 try:
                     batchable = self._batch_size > 1 and can_batch(task.source)
                 except Exception as exc:  # 分类失败只算这一个文件的错，不能带走整条队列
@@ -194,16 +224,23 @@ class ConvertWorker(QThread):
                 with self._lock:
                     # 「还没开始就被取消」的判断和「登记当前行」要原子完成：
                     # 反序的话，这中间点「放弃」会被下面清标记的动作抹掉。
-                    skipped = row_id in self._cancelled_ids
-                    if not skipped:
+                    # 变量名不能叫 skipped——那是上面那个计数器，被布尔值覆盖过一次
+                    # 之后，日志里的「跳过 N」就成了垃圾数字。
+                    was_cancelled = row_id in self._cancelled_ids
+                    if not was_cancelled:
                         self._abandon = False
                         self._current_id = row_id
-                if skipped:
+                if was_cancelled:
                     cancelled += 1
                     self.task_cancelled.emit(row_id, NOT_SUBMITTED_MSG)
                     continue
                 self.task_started.emit(row_id)
                 app_log.get().info("开始转换：%s -> %s", task.source, task.output_md)
+                est = quota.estimate([task.source])
+                note = quota.over_budget_note(est.pages, est.unknown)
+                if note:
+                    self.task_progress.emit(row_id, note)
+                    app_log.get().info("页数预算提示：%s", note)
                 try:
                     convert_file(
                         task.source,
@@ -235,7 +272,8 @@ class ConvertWorker(QThread):
             # 之后每次拖进来的文件都会永远停在「排队中」。
             try:
                 flush_group()
-                app_log.get().info("队列结束：成功 %d / 失败 %d / 取消 %d", ok, fail, cancelled)
+                app_log.get().info("队列结束：成功 %d / 失败 %d / 取消 %d / 跳过 %d",
+                                   ok, fail, cancelled, skipped)
             except Exception:
                 pass
             self._current_id = None

@@ -17,6 +17,7 @@ import requests
 
 from app.core import app_log
 from app.core.config import MAX_BATCH_FILES
+from app.engine import quota
 from app.engine.errors import (
     MineruError,
     friendly_message,
@@ -129,6 +130,9 @@ class MineruClient:
         upload_url = _require_https(raw_upload_url, "上传")
         _report(progress, "上传文件中…")
         self._retry(lambda: self._upload(upload_url, source), cancel_check)
+        # 上传成功 = 服务端已经拿到这一份，页数从这一刻起开始计费。
+        # 放在这里而不是调用方，是为了"提交前就被拒"的情况不入账。
+        quota.book(source, page_ranges)
         _report(progress, "MinerU 转换中…")
         data = self._poll_batch(batch_id, cancel_check, progress=progress)
 
@@ -247,53 +251,125 @@ class MineruClient:
                 raise MineruError("已取消该任务", code="CANCELLED")
             _report(progress, f"上传文件 {i}/{total}…")
             self._retry(lambda u=url, s=src: self._upload(u, s), cancel_check)
+        for src in sources:                   # 全部上传完才开始计费性的轮询
+            quota.book(src)
 
         _report(progress, f"MinerU 转换中（{total} 个文件）…")
-        # 批量：单个文件失败不中断整批，等所有记录进入终态后逐个判定
-        data = self._poll_batch(batch_id, cancel_check, fail_fast=False, progress=progress)
-        records = _records(data)
+        # 边完成边收割：谁先转完谁先落盘，不等最慢的那个。
+        # 批量场景下单个文件失败/超时只影响它自己（fail_fast=False）。
+        errors = self._harvest_while_polling(batch_id, sources, jobs, cancel_check, progress)
+        return [(src, out_md, errors.get(i)) for i, (src, out_md) in enumerate(jobs)]
 
-        # 按 data_id 精确配对（提交时已保证唯一），返回顺序不可靠也不会错位
-        by_id: dict[str, dict] = {}
-        for rec in records:
+    def _harvest_while_polling(
+        self,
+        batch_id: str,
+        sources: list[Path],
+        jobs: list[tuple[Path, Path]],
+        cancel_check: CancelCheck | None = None,
+        progress: ProgressCb | None = None,
+    ) -> dict[int, str]:
+        """轮询的同时逐个收割，返回 {批内序号: 错误原因}；成功的文件不在结果里。
+
+        两条规则必须同时成立，所以只能有一处轮询实现：
+        1) 配对只认 data_id；整轮都没带 data_id 才允许按位置兜底。部分缺失时兜底
+           会把 A 的 Markdown 写给 B 且两边都报成功（静默错文件）。
+        2) 超时/未完成只交代没转完的那几个——已完成的必须先落盘，否则整批重跑
+           等于把已经付过的额度再付一遍。
+        """
+        errors: dict[int, str] = {}
+        handled: set[int] = set()
+        timed_out = False
+        started = time.time()
+        # data_id 的格式只有 _data_id_for 一处定义，这里按它反查，不再自己解析一遍
+        by_data_id = {_data_id_for(i): i for i in range(len(sources))}
+
+        def pair_index(rec: dict, records: list[dict], position: int) -> int | None:
             key = rec.get("data_id")
             if key:
-                by_id[key] = rec
-        # 只有“整批都没带 data_id”时才允许按位置兜底。
-        # 部分缺失时兜底会把 A 文件的 Markdown 写给 B 文件，且两者都报成功——静默错文件。
-        positional_ok = bool(records) and not by_id
+                return by_data_id.get(key)
+            # 流式收割之后，"这轮没有 data_id"不再等于"这轮就是全批"：
+            # 只回一条记录时按位置兜底会把 B 的 Markdown 写给 A，且两边都报成功。
+            # 所以位置兜底额外要求「这一轮的记录条数正好等于本批文件数」。
+            if (not any(r.get("data_id") for r in records)
+                    and len(records) == len(sources) and position < len(sources)):
+                return position
+            return None
 
-        results: list[tuple[Path, Path, str | None]] = []
-        for idx, (src, out_md) in enumerate(jobs):
-            source = Path(src)
-            out_md = Path(out_md)
-            rec = by_id.get(_data_id_for(idx))
-            if rec is None and positional_ok and idx < len(records):
-                rec = records[idx]  # 兜底：按提交顺序（此时全部记录都无 data_id，一一对应）
-            if rec is None:
-                results.append((source, out_md, "未返回结果"))
+        try:
+            for data in self._poll_rounds(batch_id, cancel_check, fail_fast=False, progress=progress):
+                records = _records(data)
+                for position, rec in enumerate(records):
+                    idx = pair_index(rec, records, position)
+                    if idx is None or idx in handled:
+                        continue
+                    state = rec.get("state")
+                    if state == "failed":
+                        handled.add(idx)
+                        raw = rec.get("err_msg") or ""
+                        err = server_failure_message(raw) or "unknown"
+                        errors[idx] = f"转换失败：{err}"
+                        # 原文一起留：服务端给的是英文，翻译后的文案不足以定位
+                        app_log.get().error(
+                            "批次 %s 第 %d 件 %s 失败：%s（+%.0fs）",
+                            batch_id, idx + 1, sources[idx].name, redact(raw) or err,
+                            time.time() - started)
+                    elif state == "done":
+                        handled.add(idx)
+                        errors[idx] = self._harvest_one(rec, jobs[idx], cancel_check, progress)
+                        took = time.time() - started
+                        if errors[idx] is None:
+                            del errors[idx]
+                            app_log.get().info(
+                                "批次 %s 第 %d 件 %s 完成（+%.0fs）",
+                                batch_id, idx + 1, sources[idx].name, took)
+                        else:
+                            app_log.get().error(
+                                "批次 %s 第 %d 件 %s 服务端已完成但收割失败：%s（+%.0fs）",
+                                batch_id, idx + 1, sources[idx].name, redact(errors[idx]), took)
+        except MineruError as exc:
+            if exc.code != "TIMEOUT":
+                raise
+            timed_out = True
+
+        leftovers = [sources[i].name for i in range(len(sources)) if i not in handled]
+        for idx in range(len(sources)):
+            if idx in handled:
                 continue
-            if rec.get("state") == "failed":
-                err = server_failure_message(rec.get("err_msg") or "") or "unknown"
-                results.append((source, out_md, f"转换失败：{err}"))
-                continue
+            errors[idx] = (
+                "转换超时未完成（MinerU 可能仍在解析，稍后单独重试这一个文件）"
+                if timed_out else "未返回结果"
+            )
+        if leftovers:
+            app_log.get().error(
+                "批次 %s %s：%s", batch_id,
+                "超时仍未完成" if timed_out else "没有返回结果", "、".join(leftovers))
+        return errors
+
+    def _harvest_one(self, rec: dict, job: tuple[Path, Path],
+                     cancel_check: CancelCheck | None = None,
+                     progress: ProgressCb | None = None) -> str | None:
+        """下载并写出一个已完成的任务；返回错误原因，None 表示成功。"""
+        _src, out_md = job
+        try:
+            zip_url = _require_https(rec.get("full_zip_url") or "", "结果下载")
+            tmp_zip = out_md.with_suffix(".zip.tmp")
             try:
-                zip_url = _require_https(rec.get("full_zip_url") or "", "结果下载")
-                tmp_zip = out_md.with_suffix(".zip.tmp")
-                try:
-                    self._retry(lambda z=zip_url, t=tmp_zip: self._download(z, t), cancel_check)
-                    _extract_full_md(tmp_zip, out_md)
-                    _extract_sidecars(tmp_zip, out_md, self._extra_formats, progress)
-                finally:
-                    _safe_unlink(tmp_zip)
-            except MineruError as exc:
-                results.append((source, out_md, friendly_message(exc)))
-            except Exception as exc:  # 任何一个文件的意外失败都不能带走整批
-                app_log.get().exception("批量中该件未预期错误 %s：%s", source.name, exc)
-                results.append((source, out_md, f"未预期错误：{exc}"))
-            else:
-                results.append((source, out_md, None))
-        return results
+                self._retry(lambda z=zip_url, t=tmp_zip: self._download(z, t), cancel_check)
+                _extract_full_md(tmp_zip, out_md)
+                _extract_sidecars(tmp_zip, out_md, self._extra_formats, progress)
+            finally:
+                _safe_unlink(tmp_zip)
+        except MineruError as exc:
+            if exc.code == "CANCELLED":
+                raise           # 放弃必须整批交代，不能被咽成"某一个文件失败了"
+            # 原始原因也要留一份（脱敏后）：只写人话文案的话，事后根本查不出
+            # 是签名过期、连接被断还是磁盘写不进去。
+            app_log.get().warning("收割失败 %s：%s", out_md.name, redact(str(exc)))
+            return friendly_message(exc)
+        except Exception as exc:  # 任何一个文件的意外失败都不能带走整批
+            app_log.get().exception("批量中该件未预期错误 %s：%s", out_md.name, exc)
+            return f"未预期错误：{exc}"
+        return None
 
     # ---------- 各步骤 ----------
 
@@ -319,6 +395,7 @@ class MineruClient:
         urls = data.get("file_urls") or []
         if not batch_id or not urls:
             raise MineruError(f"申请上传链接失败: {redact(str(body))}")
+        app_log.get().info("批次 %s 提交 %d 个文件", batch_id, len(sources))
         return batch_id, urls
 
     def _create_batch(
@@ -348,6 +425,7 @@ class MineruClient:
         urls = data.get("file_urls") or []
         if not batch_id or not urls:
             raise MineruError(f"申请上传链接失败: {redact(str(body))}")
+        app_log.get().info("批次 %s 提交 1 个文件：%s", batch_id, source.name)
         return batch_id, urls[0]
 
     def _upload(self, url: str, source: Path) -> None:
@@ -390,12 +468,38 @@ class MineruClient:
         fail_fast: bool = True,
         progress: ProgressCb | None = None,
     ) -> dict[str, Any]:
-        """轮询结果。fail_fast=True 时任一失败立即报错；批量场景传 False，等全部终态后逐个判定。"""
+        """轮询到终态并返回最后一轮数据（单文件流程用；批量走 _harvest_while_polling）。"""
+        last: dict[str, Any] = {}
+        for data in self._poll_rounds(batch_id, cancel_check, fail_fast=fail_fast, progress=progress):
+            last = data
+        return last
+
+    def _poll_rounds(
+        self,
+        batch_id: str,
+        cancel_check: CancelCheck | None = None,
+        fail_fast: bool = True,
+        progress: ProgressCb | None = None,
+    ):
+        """轮询的唯一实现，每轮 yield 一次 data。
+
+        单文件（等终态）和批量（边完成边收割）都必须走这里：同一条退避/容错规则
+        写两遍必然会漂。fail_fast=True 时任一失败立即抛错；批量传 False，
+        失败记录交给调用方按文件粒度判定。
+        """
         started = time.time()
         delay = _POLL_INITIAL
         net_failures = 0
         seen_records = False
         last_msg = ""
+        last_states: dict[str, str] = {}
+        # 让给消费者的时间（批量是边收边下载）不算进超时表：那张表衡量的是
+        # "服务端多久没把这一批转完"，把本地下载算进去会把慢文件推成假超时。
+        handed_over = 0.0
+
+        def elapsed() -> float:
+            return time.time() - started - handed_over
+
         while True:
             if cancel_check and cancel_check():
                 raise MineruError("已放弃等待该任务", code="CANCELLED")
@@ -423,7 +527,7 @@ class MineruClient:
                             "MinerU 没有返回该批次的任何任务记录", code="NO_RECORDS",
                             friendly="MinerU 这次没有回传任务状态，请稍后重试这个文件。",
                         )
-                elif time.time() - started >= self._timeout:
+                elif elapsed() >= self._timeout:
                     raise MineruError(f"转换超时（>{self._timeout}s）", code="TIMEOUT")
                 _SLEEP(min(delay, _POLL_MAX))
                 delay = min(delay * 1.5, _POLL_MAX)
@@ -431,21 +535,35 @@ class MineruClient:
             seen_records = True
             net_failures = 0
             states = [r.get("state") for r in records]
+            for rec in records:
+                # 状态跃迁全部留痕：整批卡住时，唯一能回答"卡在哪个文件、卡在哪个状态"
+                # 的就是这几行（2026-10-06 排查时就缺这个）。
+                key = str(rec.get("data_id") or rec.get("name") or "?")
+                state = str(rec.get("state") or "?")
+                if last_states.get(key) != state:
+                    app_log.get().info(
+                        "批次 %s %s：%s → %s（+%.0fs）",
+                        batch_id, key, last_states.get(key, "新登记"), state,
+                        elapsed())
+                    last_states[key] = state
             msg = _progress_message(records)
             if msg and msg != last_msg:
                 last_msg = msg
                 _report(progress, msg)
+            _handover = time.time()
+            yield data
+            handed_over += time.time() - _handover
             if records and all(s == "done" for s in states):
-                return data
-            # 任一失败立即报错，避免空转到超时
+                return
+            # 任一失败立即报错，避免空转到超时（仅单文件；批量按文件粒度判定）
             failed = next((r for r in records if r.get("state") == "failed"), None)
             if failed is not None:
-                err = failed.get("err_msg") or "unknown"
                 if fail_fast:
-                    raise MineruError(f"转换失败：{server_failure_message(err)}")
-                if records and all(s in ("done", "failed") for s in states):
-                    return data
-            if time.time() - started >= self._timeout:
+                    err = failed.get("err_msg") or "unknown"
+                    raise MineruError(f"转换失败：{server_failure_message(err)}", code="SERVER_FAILED")
+                if all(s in ("done", "failed") for s in states):
+                    return
+            if elapsed() >= self._timeout:
                 raise MineruError(f"转换超时（>{self._timeout}s）", code="TIMEOUT")
             _SLEEP(min(delay, _POLL_MAX))
             delay = min(delay * 1.5, _POLL_MAX)

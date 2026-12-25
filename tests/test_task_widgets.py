@@ -152,3 +152,25 @@ def test_name_label_widens_again_when_the_window_grows(win, qapp, tmp_path):
 
     assert label.width() > narrow_width
     assert label.text() == full                     # 变宽后回到完整文件名
+
+
+def test_skipped_row_is_terminal_but_still_opens_the_folder(qapp, tmp_path):
+    """「已跳过」是终态：迟到的在途信号不能把它翻回转换中；
+    但输出文件是真实存在的，所以「打开」按钮要给——用户要能去看那份旧结果。"""
+    from app.core.collect import ConvertTask
+    from app.ui.task_widgets import TaskRow
+
+    src = tmp_path / "a.docx"
+    src.write_bytes(b"x")
+    out = tmp_path / "a.md"
+    out.write_bytes(b"# done")
+    row = TaskRow(ConvertTask(src, out, src.stem), 1)
+
+    row.set_skipped("已跳过：输出已存在，未消耗额度")
+    assert row.status == "已跳过"
+    assert not row.open_btn.isHidden()
+    assert row.cancel_btn.isHidden() and row.abandon_btn.isHidden()
+
+    row.set_busy()                                  # 迟到的 task_started
+    row.set_status("MinerU 转换中…")                 # 迟到的 progress
+    assert row.status == "已跳过"

@@ -162,6 +162,8 @@ DEFAULT_SETTINGS = {
     "batch_size": MAX_BATCH_FILES,  # 1 = 逐个转换（关闭批量提速）
     "auto_open": True,         # 全部完成后自动打开输出文件夹
     "extra_formats": [],       # 除 Markdown 外还要哪些格式；默认关闭（是否额外扣额度官方未说明）
+    # 已转过的默认跳过：官方 1000 页/日之后降优先级，重拖同一文件夹等于把付过的再付一遍
+    "skip_existing": True,
 }
 
 
@@ -309,6 +311,8 @@ def load_settings() -> dict:
             result["extra_formats"] = sorted({
                 f for f in raw_formats if isinstance(f, str) and f in EXTRA_FORMATS
             })
+        if isinstance(s.get("skip_existing"), bool):
+            result["skip_existing"] = s["skip_existing"]
     return result
 
 
@@ -321,6 +325,7 @@ def save_settings(settings: dict) -> None:
     batch_size = settings.get("batch_size", DEFAULT_SETTINGS["batch_size"])
     auto_open = settings.get("auto_open", DEFAULT_SETTINGS["auto_open"])
     extra_formats = settings.get("extra_formats", DEFAULT_SETTINGS["extra_formats"])
+    skip_existing = settings.get("skip_existing", DEFAULT_SETTINGS["skip_existing"])
 
     if not isinstance(is_ocr, bool):
         raise ValueError("OCR 开关必须为布尔值")
@@ -338,6 +343,8 @@ def save_settings(settings: dict) -> None:
         f not in EXTRA_FORMATS for f in extra_formats
     ):
         raise ValueError("额外输出格式只能是 docx / html / latex 的组合")
+    if not isinstance(skip_existing, bool):
+        raise ValueError("跳过已转换的开关必须为布尔值")
 
     with _config_lock():
         data = _read_config()
@@ -349,6 +356,7 @@ def save_settings(settings: dict) -> None:
             "batch_size": batch_size,
             "auto_open": auto_open,
             "extra_formats": sorted(set(extra_formats)),
+            "skip_existing": skip_existing,
         }
         _write_config(data)
 

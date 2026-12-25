@@ -212,3 +212,22 @@ class TaskRow(QWidget):
         self.cancel_btn.hide()
         self.abandon_btn.hide()
         self.open_btn.hide()
+
+    def set_skipped(self, msg: str) -> None:
+        """已跳过：输出早就在磁盘上，这一轮没提交、没花额度。
+
+        与「已取消」的区别必须看得见——文件是好的，所以「打开」要给；
+        进度条走满但不报失败，避免用户以为出了错。
+        """
+        if self._terminal:
+            return
+        self._terminal = True
+        self.status = "已跳过"
+        self.status_label.setText("已跳过")
+        self._set_state("skipped")
+        self.setToolTip(msg)
+        self.bar.setRange(0, 1)
+        self.bar.setValue(1)
+        self.cancel_btn.hide()
+        self.abandon_btn.hide()
+        self.open_btn.show()

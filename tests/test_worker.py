@@ -243,3 +243,165 @@ def test_all_done_survives_a_broken_teardown(qapp, tmp_path, monkeypatch):
         w.run()
 
     assert "value" in done                          # 收尾信号不能被异常吃掉
+
+
+def test_files_with_existing_output_are_skipped_not_resubmitted(qapp, tmp_path, monkeypatch):
+    """重拖同一个文件夹时已经转好的必须跳过。
+
+    2026-10-06 实测：用户重拖同一批 34 个文件，把已经付过的约 714 页额度又付了一遍，
+    而官方规则是超过 1000 页/日就降优先级——白付的那一半正好把整批推进慢车道。
+    """
+    done_src, done_out = _task(tmp_path, "done.docx")
+    done_out.write_bytes(b"# done-by-mineru")     # 上次已经转好的 Markdown
+    new_src, new_out = _task(tmp_path, "new.docx")
+
+    items = [(0, type("T", (), {"source": done_src, "output_md": done_out})()),
+             (1, type("T", (), {"source": new_src, "output_md": new_out})())]
+    w = ConvertWorker(items, "sk-test", batch_size=10)
+    monkeypatch.setattr(worker_mod, "MineruClient", lambda *a, **k: object())
+
+    submitted: dict = {}
+
+    def fake_convert_many(client, jobs, progress=None, cancel_check=None):
+        submitted["names"] = [str(j[0].name) for j in jobs]
+        return [(s, o, None) for s, o in jobs]
+
+    monkeypatch.setattr(worker_mod, "convert_many", fake_convert_many)
+
+    skipped: list[tuple[int, str]] = []
+    finished: list[tuple[int, bool]] = []
+    w.task_skipped.connect(lambda i, m: skipped.append((i, m)))
+    w.task_finished.connect(lambda i, ok, m: finished.append((i, ok)))
+    done: dict = {}
+    w.all_done.connect(lambda ok, f, c: done.update(value=(ok, f, c)))
+    w.run()
+
+    assert submitted["names"] == ["new.docx"]       # 已转过的绝不再提交
+    assert [i for i, _ in skipped] == [0]
+    assert any("未消耗额度" in m for _i, m in skipped), skipped
+    assert finished == [(1, True)]
+    assert done["value"] == (1, 0, 0)               # 跳过既不算成功也不算失败
+
+
+def test_skip_existing_can_be_turned_off_for_a_forced_reconvert(qapp, tmp_path, monkeypatch):
+    """关掉开关就要真的重转：用户改了源文件、或想换个模型重跑对比时靠它。"""
+    src, out = _task(tmp_path, "done.docx")
+    out.write_bytes(b"# old-result")               # 已有旧结果
+    items = [(0, type("T", (), {"source": src, "output_md": out})())]
+    w = ConvertWorker(items, "sk-test", batch_size=10, skip_existing=False)
+    monkeypatch.setattr(worker_mod, "MineruClient", lambda *a, **k: object())
+
+    submitted: dict = {}
+
+    def fake_convert_many(client, jobs, progress=None, cancel_check=None):
+        submitted["names"] = [str(j[0].name) for j in jobs]
+        return [(s, o, None) for s, o in jobs]
+
+    monkeypatch.setattr(worker_mod, "convert_many", fake_convert_many)
+    skipped: list[int] = []
+    w.task_skipped.connect(lambda i, m: skipped.append(i))
+    w.all_done.connect(lambda *_a: None)
+    w.run()
+
+    assert skipped == []
+    assert submitted["names"] == ["done.docx"]
+
+
+def _pdf_task(tmp_path, name, pages):
+    from pypdf import PdfWriter
+
+    src = tmp_path / name
+    writer = PdfWriter()
+    for _ in range(pages):
+        writer.add_blank_page(width=612, height=792)
+    with src.open("wb") as fh:
+        writer.write(fh)
+    return src, src.with_suffix(".md")
+
+
+def test_worker_warns_before_crossing_the_daily_priority_cap(qapp, tmp_path, monkeypatch):
+    """越线之前必须提前说清楚：超出 1000 页不是失败，是排队靠后。
+    2026-10-06 用户看到的就是「突然变慢 21 倍」，而界面上一个字都没提。"""
+    from app.core import app_log
+    from app.engine import quota
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    monkeypatch.setattr(app_log, "LOG_DIR", log_dir)
+    monkeypatch.setattr(quota, "PRIORITY_PAGES", 5)
+
+    src, out = _pdf_task(tmp_path, "a.pdf", 3)
+    quota.add(4)                                   # 今日已用 4 页，这批 3 页就会越线
+    items = [(0, type("T", (), {"source": src, "output_md": out})())]
+    w = ConvertWorker(items, "sk-test", batch_size=1)
+    monkeypatch.setattr(worker_mod, "MineruClient", lambda *a, **k: object())
+    monkeypatch.setattr(worker_mod, "convert_file", lambda *a, **k: None)
+
+    msgs: list[str] = []
+    w.task_progress.connect(lambda _i, m: msgs.append(m))
+    w.all_done.connect(lambda *_a: None)
+    w.run()
+
+    assert any("优先级" in m and "排队" in m for m in msgs), msgs
+    assert any("7/5" in m or "4/5" in m for m in msgs), msgs   # 数字要给出来
+
+
+def test_skip_count_in_the_log_survives_a_later_cancelled_row(qapp, tmp_path, monkeypatch, caplog):
+    """独立复核抓到：单文件分支里 `skipped` 这个名字本来就被当作
+    「这一行是否已被取消」的布尔值用过一次，计数器被它覆盖之后，
+    日志里的「跳过 N」就成了垃圾数字。"""
+    import logging
+
+    from app.core import app_log
+
+    caplog.set_level(logging.INFO, logger=app_log.get().name)
+    done_src, done_out = _task(tmp_path, "done.docx")
+    done_out.write_bytes(b"# already")
+    html, html_out = _task(tmp_path, "single.html")            # 不可批量 → 走单文件分支
+    new_src, new_out = _task(tmp_path, "new.docx")
+
+    items = [(0, type("T", (), {"source": done_src, "output_md": done_out})()),
+             (1, type("T", (), {"source": html, "output_md": html_out})()),
+             (2, type("T", (), {"source": new_src, "output_md": new_out})())]
+    w = ConvertWorker(items, "sk-test", batch_size=10)
+    monkeypatch.setattr(worker_mod, "MineruClient", lambda *a, **k: object())
+    monkeypatch.setattr(worker_mod, "convert_file", lambda *a, **k: None)
+    monkeypatch.setattr(worker_mod, "convert_many",
+                        lambda client, jobs, **kw: [(s, o, None) for s, o in jobs])
+    w.all_done.connect(lambda *_a: None)
+    w.run()
+
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "跳过 1" in text, text
+
+
+def test_rows_sharing_one_output_are_never_skipped(qapp, tmp_path, monkeypatch):
+    """默认「同名输出直接覆盖」时，两行抢同一个 .md：第一行转完之后，
+    第二行会被 already_converted 判成"已转好"，而它其实从未提交——
+    跳过就是静默丢文件。同名冲突时一律不跳，维持原来的覆盖语义。"""
+    d1 = tmp_path / "d1"; d1.mkdir()
+    d2 = tmp_path / "d2"; d2.mkdir()
+    a, _ = _pdf_task(d1, "同名.pdf", 2)
+    b, _ = _pdf_task(d2, "同名.pdf", 2)
+    shared = tmp_path / "out.md"
+    shared.write_bytes(b"# from-a-last-run")     # 上一轮 a 转出来的结果
+
+    items = [(0, type("T", (), {"source": a, "output_md": shared})()),
+             (1, type("T", (), {"source": b, "output_md": shared})())]
+    w = ConvertWorker(items, "sk-test", batch_size=10)
+    monkeypatch.setattr(worker_mod, "MineruClient", lambda *a2, **k: object())
+
+    submitted: dict = {}
+
+    def fake_convert_many(client, jobs, progress=None, cancel_check=None):
+        submitted["names"] = [str(j[0].name) for j in jobs]
+        return [(s, o, None) for s, o in jobs]
+
+    monkeypatch.setattr(worker_mod, "convert_many", fake_convert_many)
+    skipped: list[int] = []
+    w.task_skipped.connect(lambda i, m: skipped.append(i))
+    w.all_done.connect(lambda *_a: None)
+    w.run()
+
+    assert skipped == []                                   # 一个都不许跳
+    assert submitted["names"] == ["同名.pdf", "同名.pdf"]   # 两行都提交（后者覆盖前者，与改动前一致）

@@ -42,6 +42,9 @@ class FakeSession:
         self.post_responses: list[FakeResp] = []
         self.get_responses: list[FakeResp] = []
         self.put_response = FakeResp()
+        # 给按 URL 分流的下载（边完成边收割时，轮询与下载会交替发生，
+        # 只能按顺序排队的 get_responses 表达不了这种交错）
+        self.zip_bodies: dict[str, bytes] | None = None
 
     def post(self, url, headers=None, json=None, timeout=None):
         self.posts.append({"url": url, "json": json, "headers": headers})
@@ -49,6 +52,8 @@ class FakeSession:
 
     def get(self, url, **kwargs):
         self.gets.append(url)
+        if self.zip_bodies and url in self.zip_bodies:
+            return FakeResp(content=self.zip_bodies[url])
         return self.get_responses.pop(0)
 
     def put(self, url, data=None, timeout=None):
@@ -142,6 +147,19 @@ def test_poll_failed_state(tmp_path):
     s.get_responses = [FakeResp(body={"data": {"extract_result": [{"state": "failed", "err_msg": "bad"}]}})]
     with pytest.raises(MineruError, match="bad"):
         _client(s).convert(src, tmp_path / "o.md")
+
+
+def test_poll_failed_state_is_tagged_for_chunk_retry(tmp_path):
+    """服务端判定任务失败要带可识别标记，分段流程才知道这一段值得重试一次。"""
+    src = tmp_path / "a.pdf"; src.write_bytes(b"x")
+    s = FakeSession()
+    s.post_responses = [FakeResp(body={"code": 0, "data": {"batch_id": "b", "file_urls": ["https://up/1"]}})]
+    s.get_responses = [FakeResp(body={"data": {"extract_result": [
+        {"state": "failed", "err_msg": "parsing failed, please try again later"}]}})]
+    with pytest.raises(MineruError) as ei:
+        _client(s).convert(src, tmp_path / "o.md")
+    assert ei.value.code == "SERVER_FAILED"
+    assert "转换失败：MinerU 解析失败，请稍后重试" in str(ei.value)
 
 
 def test_poll_timeout(tmp_path):
@@ -839,6 +857,8 @@ def test_batch_poll_reports_completed_file_count(tmp_path, monkeypatch):
         for i in (2, 3)
     ]
     s = FakeSession()
+    # 边完成边收割之后，轮询与下载是交错的，只能按 URL 分流下载内容
+    s.zip_bodies = {f"https://z/{i}": _make_zip(tmp_path / f"z{i}", {"full.md": b"x"}) for i in (1, 2, 3)}
     s.post_responses = [FakeResp(body={"code": 0, "data": {
         "batch_id": "b", "file_urls": [f"https://up/{i}" for i in range(3)]}})]
     s.get_responses = [
@@ -846,8 +866,6 @@ def test_batch_poll_reports_completed_file_count(tmp_path, monkeypatch):
             {"state": "done", "data_id": "f1", "full_zip_url": "https://z/1"}] + running}}),
         FakeResp(body={"data": {"extract_result": [
             {"state": "done", "data_id": f"f{i}", "full_zip_url": f"https://z/{i}"} for i in (1, 2, 3)]}}),
-    ] + [
-        FakeResp(content=_make_zip(tmp_path / f"z{i}", {"full.md": b"x"})) for i in (1, 2, 3)
     ]
     msgs: list[str] = []
     results = _client(s).convert_batch(jobs, progress=msgs.append)
@@ -1212,4 +1230,301 @@ def test_poll_keeps_waiting_once_records_have_been_seen(tmp_path, monkeypatch):
     ]
     _client(s).convert(src, tmp_path / "a.md")
     assert (tmp_path / "a.md").read_bytes() == b"# ok"
+
+
+# ---------- 边完成边收割（2026-10-06 实测：整批连坐把 26 个已完成的文件一起判死刑） ----------
+
+def test_batch_harvests_each_file_as_soon_as_it_finishes(tmp_path, monkeypatch):
+    """一个文件转完就该落盘，而不是等全批进终态。
+
+    实测现场：12:33 那批 34 个文件里 26 个早就转好了，因为要等最慢的那个，
+    30 分钟后整批超时，26 份 Markdown 一个都没下载，额度白扣。
+    """
+    monkeypatch.setattr(client_mod, "_SLEEP", lambda _s: None)
+    a = tmp_path / "a.pdf"; a.write_bytes(b"a")
+    b = tmp_path / "b.pdf"; b.write_bytes(b"b")
+    s = FakeSession()
+    s.zip_bodies = {
+        "https://z/1": _make_zip(tmp_path / "z1", {"full.md": b"AAA"}),
+        "https://z/2": _make_zip(tmp_path / "z2", {"full.md": b"BBB"}),
+    }
+    s.post_responses = [FakeResp(body={"code": 0, "data": {
+        "batch_id": "b1", "file_urls": ["https://up/1", "https://up/2"]}})]
+    s.get_responses = [
+        FakeResp(body={"data": {"extract_result": [
+            {"state": "done", "data_id": "f1", "full_zip_url": "https://z/1"},
+            {"state": "running", "data_id": "f2"},
+        ]}}),
+        FakeResp(body={"data": {"extract_result": [
+            {"state": "done", "data_id": "f1", "full_zip_url": "https://z/1"},
+            {"state": "done", "data_id": "f2", "full_zip_url": "https://z/2"},
+        ]}}),
+    ]
+    results = _client(s).convert_batch([(a, tmp_path / "a.md"), (b, tmp_path / "b.md")])
+
+    seq = ["轮询" if u.endswith("/b1") else u.rsplit("/", 1)[-1] for u in s.gets]
+    assert seq == ["轮询", "1", "轮询", "2"]      # 第一次轮询完就先下 1，不等 2
+    assert (tmp_path / "a.md").read_bytes() == b"AAA"
+    assert (tmp_path / "b.md").read_bytes() == b"BBB"
+    assert [e for _, _, e in results] == [None, None]
+
+
+def test_batch_timeout_keeps_the_files_that_finished(tmp_path, monkeypatch):
+    """超时只该交代没转完的那几个：已经 done 的必须先收割，
+    否则用户看到的是一整批红色，而服务端其实已经把大部分页算完了。"""
+    monkeypatch.setattr(client_mod, "_SLEEP", lambda _s: None)
+    a = tmp_path / "a.pdf"; a.write_bytes(b"a")
+    b = tmp_path / "b.pdf"; b.write_bytes(b"b")
+    s = FakeSession()
+    s.zip_bodies = {"https://z/1": _make_zip(tmp_path / "z1", {"full.md": b"AAA"})}
+    s.post_responses = [FakeResp(body={"code": 0, "data": {
+        "batch_id": "b1", "file_urls": ["https://up/1", "https://up/2"]}})]
+    s.get_responses = [FakeResp(body={"data": {"extract_result": [
+        {"state": "done", "data_id": "f1", "full_zip_url": "https://z/1"},
+        {"state": "running", "data_id": "f2"},
+    ]}})]
+
+    results = _client(s, timeout=0).convert_batch([(a, tmp_path / "a.md"), (b, tmp_path / "b.md")])
+
+    assert (tmp_path / "a.md").read_bytes() == b"AAA"       # 完成的那个保住了
+    assert results[0][2] is None
+    assert results[1][2] and "超时" in results[1][2]         # 没完成的那个单独交代原因
+    assert len([u for u in s.gets if u.endswith("/b1")]) == 1  # 超时后不再继续轮询
+
+
+def test_batch_sidecar_hint_still_reaches_the_user(tmp_path, monkeypatch):
+    """收割挪进轮询循环时，最容易丢的就是 progress：
+    「没有覆盖你已有的 a.html」这句提示必须仍然出现在界面上。"""
+    monkeypatch.setattr(client_mod, "_SLEEP", lambda _s: None)
+    a = tmp_path / "a.pdf"; a.write_bytes(b"a")
+    (tmp_path / "a.html").write_bytes(b"USER OWN PAGE")     # 用户自己的文件
+    s = FakeSession()
+    s.zip_bodies = {"https://z/1": _make_zip(tmp_path / "z1", {
+        "full.md": b"# doc", "full.html": b"GENERATED PAGE"})}
+    s.post_responses = [FakeResp(body={"code": 0, "data": {
+        "batch_id": "b1", "file_urls": ["https://up/1"]}})]
+    s.get_responses = [FakeResp(body={"data": {"extract_result": [
+        {"state": "done", "data_id": "f1", "full_zip_url": "https://z/1"}]}})]
+    msgs: list[str] = []
+    results = _client(s, extra_formats=["html"]).convert_batch(
+        [(a, tmp_path / "a.md")], progress=msgs.append)
+
+    assert [e for _, _, e in results] == [None]
+    assert (tmp_path / "a.html").read_bytes() == b"USER OWN PAGE"
+    assert any("a.html" in m for m in msgs), msgs
+
+
+def test_batch_logs_batch_id_and_each_files_outcome(tmp_path, monkeypatch, caplog):
+    """今天最难的地方在于：日志里既没有 batch_id（事后无法回查服务端那一批），
+    也说不清是哪一个文件卡住、服务端给了什么原因。"""
+    import logging
+
+    from app.core import app_log
+
+    monkeypatch.setattr(client_mod, "_SLEEP", lambda _s: None)
+    caplog.set_level(logging.INFO, logger=app_log.get().name)
+    a = tmp_path / "a.pdf"; a.write_bytes(b"a")
+    b = tmp_path / "b.pdf"; b.write_bytes(b"b")
+    s = FakeSession()
+    s.zip_bodies = {"https://z/1": _make_zip(tmp_path / "z1", {"full.md": b"AAA"})}
+    s.post_responses = [FakeResp(body={"code": 0, "data": {
+        "batch_id": "b1", "file_urls": ["https://up/1", "https://up/2"]}})]
+    s.get_responses = [
+        FakeResp(body={"data": {"extract_result": [
+            {"state": "pending", "data_id": "f1"},
+            {"state": "pending", "data_id": "f2"},
+        ]}}),
+        FakeResp(body={"data": {"extract_result": [
+            {"state": "done", "data_id": "f1", "full_zip_url": "https://z/1"},
+            {"state": "failed", "data_id": "f2", "err_msg": "parsing failed"},
+        ]}}),
+    ]
+    _client(s).convert_batch([(a, tmp_path / "a.md"), (b, tmp_path / "b.md")])
+
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "批次 b1" in text                                   # 事后能回查这一批
+    assert "pending" in text and "done" in text                # 状态跃迁看得见
+    assert "b.pdf" in text and "parsing failed" in text        # 哪个文件、什么原因
+    assert "a.pdf" in text                                     # 成功的那件也要留痕
+
+
+# ---------- 独立复核（审阅第 1/2/3/5/7 条）钉住的边界 ----------
+
+def test_positional_fallback_refuses_a_partial_record_set(tmp_path, monkeypatch):
+    """流式收割之后，"整轮都没 data_id"不再等于"这轮就是全批"。
+
+    只回一条无 data_id 的记录时按位置兜底，会把 B 文件的 Markdown 写给 A 文件，
+    而且两边都报成功——静默错文件，比报错更糟。
+    """
+    monkeypatch.setattr(client_mod, "_SLEEP", lambda _s: None)
+    a = tmp_path / "a.pdf"; a.write_bytes(b"a")
+    b = tmp_path / "b.pdf"; b.write_bytes(b"b")
+    s = FakeSession()
+    s.zip_bodies = {"https://z/2": _make_zip(tmp_path / "z2", {"full.md": b"BBB"})}
+    s.post_responses = [FakeResp(body={"code": 0, "data": {
+        "batch_id": "b1", "file_urls": ["https://up/1", "https://up/2"]}})]
+    s.get_responses = [FakeResp(body={"data": {"extract_result": [
+        {"state": "done", "full_zip_url": "https://z/2"}]}})]   # 只回一条，且没有 data_id
+
+    results = _client(s, timeout=0).convert_batch(
+        [(a, tmp_path / "a.md"), (b, tmp_path / "b.md")])
+
+    assert not (tmp_path / "a.md").exists()                    # 绝不能把 BBB 写给 a
+    assert [e for _, _, e in results] == ["未返回结果", "未返回结果"]
+
+
+def test_download_time_does_not_eat_the_poll_timeout(tmp_path):
+    """独立复核抓到第一版这条测试是假的：下载只睡 2 秒、超时表给 3 秒，
+    下一轮先返回"全部完成"，带 bug 的版本照样通过。现在让下载耗时明确超过
+    整张超时表——只有"下载时间不算进表"这条成立，这一批才不会被判超时。
+    """
+    import time as _time
+
+    a = tmp_path / "a.pdf"; a.write_bytes(b"a")
+    b = tmp_path / "b.pdf"; b.write_bytes(b"b")
+    s = FakeSession()
+    s.zip_bodies = {
+        "https://z/1": _make_zip(tmp_path / "z1", {"full.md": b"AAA"}),
+        "https://z/2": _make_zip(tmp_path / "z2", {"full.md": b"BBB"}),
+    }
+
+    def slow_get(url, **kw):
+        s.gets.append(url)
+        if url.startswith("https://z/"):
+            if url.endswith("/1"):
+                _time.sleep(4.0)               # 本地下载比整张超时表还慢
+            return FakeResp(content=s.zip_bodies[url])
+        return s.get_responses.pop(0)
+
+    s.get = slow_get
+    s.post_responses = [FakeResp(body={"code": 0, "data": {
+        "batch_id": "b1", "file_urls": ["https://up/1", "https://up/2"]}})]
+    s.get_responses = [
+        FakeResp(body={"data": {"extract_result": [
+            {"state": "done", "data_id": "f1", "full_zip_url": "https://z/1"},
+            {"state": "running", "data_id": "f2"}]}}),
+        FakeResp(body={"data": {"extract_result": [
+            {"state": "done", "data_id": "f1", "full_zip_url": "https://z/1"},
+            {"state": "done", "data_id": "f2", "full_zip_url": "https://z/2"}]}}),
+    ]
+    results = _client(s, timeout=3).convert_batch(
+        [(a, tmp_path / "a.md"), (b, tmp_path / "b.md")])
+
+    assert [e for _, _, e in results] == [None, None]          # 4 秒下载不该吃掉 3 秒的表
+    assert (tmp_path / "b.md").read_bytes() == b"BBB"
+
+
+def test_cancel_during_harvest_is_still_reported_as_cancelled(tmp_path):
+    """独立复核抓到第一版这条测试也是假的：那批还留着一个未终态的文件，
+    下一轮轮询开头就会抛 CANCELLED，与被测的那一行无关。
+    现在让这一轮就是终态轮（全部 done）：只有收割里的 CANCELLED 能原样上抛，
+    整批才会交代成"已取消"而不是"两个文件都失败"。"""
+    state = {"cancel": False}
+    a = tmp_path / "a.pdf"; a.write_bytes(b"a")
+    b = tmp_path / "b.pdf"; b.write_bytes(b"b")
+    s = FakeSession()
+    s.zip_bodies = {"https://z/1": _make_zip(tmp_path / "z1", {"full.md": b"AAA"})}
+    s.post_responses = [FakeResp(body={"code": 0, "data": {
+        "batch_id": "b1", "file_urls": ["https://up/1", "https://up/2"]}})]
+
+    def poll_then_cancel(url, **kw):
+        s.gets.append(url)
+        body = s.get_responses.pop(0)
+        state["cancel"] = True          # 用户在这一批拿到结果后点了「放弃」
+        return body
+
+    s.get = poll_then_cancel
+    s.get_responses = [FakeResp(body={"data": {"extract_result": [
+        {"state": "done", "data_id": "f1", "full_zip_url": "https://z/1"},
+        {"state": "done", "data_id": "f2", "full_zip_url": "https://z/1"}]}})]
+
+    with pytest.raises(MineruError) as ei:
+        _client(s).convert_batch(
+            [(a, tmp_path / "a.md"), (b, tmp_path / "b.md")],
+            cancel_check=lambda: state["cancel"])
+    assert ei.value.code == "CANCELLED"
+
+
+def _real_pdf(path: Path, pages: int) -> Path:
+    from pypdf import PdfWriter
+
+    writer = PdfWriter()
+    for _ in range(pages):
+        writer.add_blank_page(width=612, height=792)
+    with path.open("wb") as fh:
+        writer.write(fh)
+    return path
+
+
+def test_pages_are_booked_only_for_files_that_were_uploaded(tmp_path, monkeypatch):
+    """提交阶段就被拒（额度尽/Key 失效/参数拒）时一个字节都没发出去，
+    账本照样累加就会越记越虚，之后整天都在误报"你已越过 1000 页"。"""
+    from app.engine import quota
+
+    monkeypatch.setattr(client_mod, "_SLEEP", lambda _s: None)
+    a = _real_pdf(tmp_path / "a.pdf", 3)
+    s = FakeSession()
+    s.post_responses = [FakeResp(body={"code": -60018, "msg": "quota used up"})]
+    with pytest.raises(MineruError):
+        _client(s).convert(a, tmp_path / "a.md")
+    assert quota.used_today() == 0
+
+    s2 = FakeSession()
+    s2.zip_bodies = {"https://z/1": _make_zip(tmp_path / "z1", {"full.md": b"AAA"})}
+    s2.post_responses = [FakeResp(body={"code": 0, "data": {
+        "batch_id": "b1", "file_urls": ["https://up/1"]}})]
+    s2.get_responses = [FakeResp(body={"data": {"extract_result": [
+        {"state": "done", "data_id": "f1", "full_zip_url": "https://z/1"}]}})]
+    _client(s2).convert(a, tmp_path / "a.md")
+    assert quota.used_today() == 3              # 真上传了才记账，按整份页数
+
+
+def test_segmented_pages_are_booked_once_per_range(tmp_path, monkeypatch):
+    """分段转换每段只提交一段页码，账要按段累加：整份 288 页 = 200 + 88，
+    既不能只记一段，也不能把整份记两遍。"""
+    from app.engine import quota
+
+    monkeypatch.setattr(client_mod, "_SLEEP", lambda _s: None)
+    a = _real_pdf(tmp_path / "big.pdf", 288)
+    for start, end, pages in ((1, 200, 200), (201, 288, 88)):
+        s = FakeSession()
+        s.zip_bodies = {f"https://z/{start}": _make_zip(tmp_path / f"z{start}", {"full.md": b"x"})}
+        s.post_responses = [FakeResp(body={"code": 0, "data": {
+            "batch_id": f"b{start}", "file_urls": [f"https://up/{start}"]}})]
+        s.get_responses = [FakeResp(body={"data": {"extract_result": [
+            {"state": "done", "data_id": "f1", "full_zip_url": f"https://z/{start}"}]}})]
+        _client(s).convert(a, tmp_path / f"big.part{start}.md", page_ranges=f"{start}-{end}")
+    assert quota.used_today() == 288
+
+
+def test_signed_url_never_reaches_the_log(tmp_path, monkeypatch, caplog):
+    """新增的日志行也必须过 redact：预签名地址是短期凭证，约定不能进日志。"""
+    import logging
+
+    import requests
+
+    from app.core import app_log
+
+    monkeypatch.setattr(client_mod, "_SLEEP", lambda _s: None)
+    caplog.set_level(logging.INFO, logger=app_log.get().name)
+    a = tmp_path / "a.pdf"; a.write_bytes(b"a")
+    s = FakeSession()
+    s.post_responses = [FakeResp(body={"code": 0, "data": {
+        "batch_id": "b1", "file_urls": ["https://up/1"]}})]
+    s.get_responses = [FakeResp(body={"data": {"extract_result": [
+        {"state": "done", "data_id": "f1", "full_zip_url": "https://z/1"}]}})]
+
+    def boom(url, **kw):
+        s.gets.append(url)
+        if url.startswith("https://z/"):
+            raise requests.ConnectionError(
+                "HTTPSConnectionPool: https://z/1?Signature=SECRETVALUE&token=TK")
+        return s.get_responses.pop(0)
+
+    s.get = boom
+    results = _client(s).convert_batch([(a, tmp_path / "a.md")])
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "SECRETVALUE" not in text and "TK" not in text
+    assert "<REDACTED>" in text
+    assert results[0][2]
 

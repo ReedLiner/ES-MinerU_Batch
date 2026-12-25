@@ -19,6 +19,21 @@ def test_roundtrip(cfg_path):
     assert config.load_key() == "sk-test-123"
 
 
+def test_skip_existing_defaults_on_and_roundtrips(cfg_path):
+    """默认必须跳过已转过的文件：2026-10-06 实测用户重拖同一文件夹，
+    把已经付过的 714 页额度又付了一遍。开关要能关（想强制重转时）。"""
+    assert config.load_settings()["skip_existing"] is True
+    config.save_settings({**config.DEFAULT_SETTINGS, "skip_existing": False})
+    assert config.load_settings()["skip_existing"] is False
+    config.save_settings({**config.DEFAULT_SETTINGS, "skip_existing": True})
+    assert config.load_settings()["skip_existing"] is True
+
+
+def test_skip_existing_rejects_non_bool(cfg_path):
+    with pytest.raises(ValueError):
+        config.save_settings({**config.DEFAULT_SETTINGS, "skip_existing": "yes"})
+
+
 def test_load_key_missing(cfg_path):
     assert config.load_key() is None
 

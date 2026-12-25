@@ -23,13 +23,21 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.core.collect import collect_paths
+from app.core.collect import SUPPORTED_EXTS, collect_paths
 from app.core.config import load_key, load_settings
 from app.engine.client import clean_stale_scratch
+from app.engine.quota import PRIORITY_PAGES, used_today
 from app.ui.settings_dialog import SettingsDialog
 from app.ui.task_widgets import DropZone, TaskRow
 from app.ui.theme import ACCENT
 from app.ui.worker import NOT_SUBMITTED_MSG, ConvertWorker
+
+# 过滤器必须由 SUPPORTED_EXTS 生成：手抄一份必然漏（.gif 就漏过一次，
+# 结果是"拖得进、点不进"）。
+PICKER_FILTER = (
+    "支持的文件 (" + " ".join(f"*{ext}" for ext in sorted(SUPPORTED_EXTS)) + ")"
+    ";;所有文件 (*.*)"
+)
 
 
 class MainWindow(QMainWindow):
@@ -44,6 +52,7 @@ class MainWindow(QMainWindow):
         self._worker: ConvertWorker | None = None
         self._next_id = 0
         self._stopped = False
+        self._skipped = 0
         self._initial_paths = list(initial_paths or [])
 
         root = QWidget()
@@ -120,8 +129,7 @@ class MainWindow(QMainWindow):
 
     def _pick_files(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(
-            self, "选择要转换的文件", "",
-            "支持的文件 (*.pdf *.doc *.docx *.ppt *.pptx *.xls *.xlsx *.png *.jpg *.jpeg *.bmp *.webp *.html *.htm);;所有文件 (*.*)",
+            self, "选择要转换的文件", "", PICKER_FILTER,
         )
         if paths:
             self._on_paths([Path(p) for p in paths])
@@ -210,6 +218,7 @@ class MainWindow(QMainWindow):
                 return
         self.overall.setMaximum(len(pending))
         self.overall.setValue(0)
+        self._skipped = 0
         settings = load_settings()
         items = [(row.row_id, row.task) for row in pending]
         worker = ConvertWorker(
@@ -218,11 +227,13 @@ class MainWindow(QMainWindow):
             language=settings["language"],
             batch_size=settings["batch_size"],
             extra_formats=settings["extra_formats"],
+            skip_existing=settings["skip_existing"],
         )
         worker.task_started.connect(self._on_task_started)
         worker.task_progress.connect(self._on_task_progress)
         worker.task_finished.connect(self._on_task_finished)
         worker.task_cancelled.connect(self._on_task_cancelled)
+        worker.task_skipped.connect(self._on_task_skipped)
         worker.all_done.connect(self._on_all_done)
         self._worker = worker
         self.stop_btn.setEnabled(True)
@@ -289,10 +300,24 @@ class MainWindow(QMainWindow):
             row.set_cancelled(msg)
         self.overall.setValue(self.overall.value() + 1)
 
+    def _on_task_skipped(self, row_id: int, msg: str) -> None:
+        row = self._row_by_id(row_id)
+        if row is not None:
+            row.set_skipped(msg)
+        self._skipped += 1
+        self.overall.setValue(self.overall.value() + 1)
+
     def _on_all_done(self, ok: int, fail: int, cancelled: int) -> None:
         parts = [f"成功 {ok} 个", f"失败 {fail} 个"]
         if cancelled:
             parts.append(f"取消 {cancelled} 个")
+        if self._skipped:
+            parts.append(f"跳过 {self._skipped} 个（输出已存在，未消耗额度）")
+        used = used_today()
+        parts.append(
+            f"本机估算今日 {used}/{PRIORITY_PAGES} 页"
+            "（超出后 MinerU 降优先级，官方数以控制台为准）"
+        )
         text = "全部完成：" + "，".join(parts)
         if self._stopped:
             text = "已停止：" + "，".join(parts)
@@ -386,6 +411,7 @@ class MainWindow(QMainWindow):
                 (worker.task_progress, self._on_task_progress),
                 (worker.task_finished, self._on_task_finished),
                 (worker.task_cancelled, self._on_task_cancelled),
+                (worker.task_skipped, self._on_task_skipped),
                 (worker.all_done, self._on_all_done),
             ):
                 try:
@@ -405,7 +431,7 @@ class MainWindow(QMainWindow):
 
     def _clear_finished(self) -> None:
         for i in reversed(range(len(self._rows))):
-            if self._rows[i].status in ("完成", "失败", "已取消"):
+            if self._rows[i].status in ("完成", "失败", "已取消", "已跳过"):
                 self.task_list.takeItem(i)
                 self._rows_by_id.pop(self._rows[i].row_id, None)
                 del self._rows[i]
